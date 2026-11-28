@@ -9,7 +9,7 @@
  *
  * All findMany/findById/create/update/remove operations accept an
  * AuthContext that enforces tenant boundaries. API routes call
- * `db.<domain>.<method>(ctx, ...)` and never touch the SQLite client directly.
+ * `db.<domain>.<method>(ctx, ...)` and never touch the MySQL client directly.
  *
  * LOT TRACKING (Change 2):
  *   Every stock-in path creates a Lot:

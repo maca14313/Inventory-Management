@@ -10,9 +10,9 @@ export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return // skip Edge runtime
 
   try {
-    const { runMigrations, ping } = await import('./lib/sqlite')
-    ping()
-    const { applied, skipped } = runMigrations()
+    const { runMigrations, ping } = await import('./lib/mysql')
+    await ping()
+    const { applied, skipped } = await runMigrations()
     if (applied.length) console.log(`[startup] migrations applied: ${applied.join(', ')}`)
     if (skipped.length) console.log(`[startup] migrations already applied: ${skipped.join(', ')}`)
 
@@ -22,7 +22,7 @@ export async function register() {
       console.log('[startup] empty database detected — seeding demo data…')
       await seedDemoData()
     }
-    console.log('[startup] server ready (sqlite)')
+    console.log('[startup] server ready (mysql)')
   } catch (err) {
     // Keep the server up — health endpoint surfaces the failure.
     console.error('[startup] DATABASE ERROR:', err instanceof Error ? err.message : err)

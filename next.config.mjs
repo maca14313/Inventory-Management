@@ -11,8 +11,8 @@ const nextConfig = {
     NEXT_PUBLIC_BASE_PATH: basePath,
   },
 
-  // Native SQLite driver must always be required from node_modules, never bundled.
-  serverExternalPackages: ['better-sqlite3'],
+  // DB driver must always be required from node_modules, never bundled.
+  serverExternalPackages: ['mysql2'],
 
   // Skip type checking during build (faster, avoids CI-only type errors).
   typescript: {

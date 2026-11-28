@@ -6,7 +6,7 @@
  *       .htaccess reverse proxy (public_html → http://127.0.0.1:3001).
  *       Port defaults to 3001 (3000 is often restricted/occupied on shared hosts).
  *
- *  B) Passenger method (if the extension exists later — DEPLOYMENT-GUIDE (1).md §5.1):
+ *  B) Passenger method (if the extension exists later — DEPLOYMENT-GUIDE (1) (1).md §5.1):
  *       Passenger intercepts .listen() and binds its own socket; PORT is ignored.
  */
 const { createServer } = require('http')

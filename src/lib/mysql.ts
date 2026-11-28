@@ -1,101 +1,195 @@
 /**
- * SQLite Layer — better-sqlite3 connection + schema + startup migrations.
+ * MySQL Layer — mysql2/promise pool + schema metadata + startup migrations.
  *
- * Plain SQLite storage — no ORM engine, no codegen (hard requirement).
- * - One synchronous connection, WAL mode, foreign keys ON (cascade/set-null works).
- * - Schema is declared here as idempotent DDL (CREATE TABLE IF NOT EXISTS …).
- * - `runMigrations()` is called from src/instrumentation.ts at app startup
- *   (deployment-guide rule 5: migrate at app start, never at install) and from
- *   scripts/migrate.js for manual runs.
- * - Databases created by earlier versions keep working: table names,
- *   column names, boolean 0/1 and epoch-ms DATETIME storage are identical.
+ * Deployment-guide compliance (cPanel + Passenger + Node.js + MySQL):
+ *   §1/§7   Database is MySQL/MariaDB provided by cPanel.
+ *   §5.2    Runtime driver: mysql2 (NO better-sqlite3 / native dev-only modules).
+ *   §5.4    ping() = SELECT 1 — the health endpoint's DB probe.
+ *   §5.5    runMigrations() — idempotent, transactional, tracked in
+ *           schema_migrations (version VARCHAR(255) PRIMARY KEY,
+ *           applied_at DATETIME(3)). Called from src/instrumentation.ts at
+ *           app startup (never at install) and scripts/migrate.js.
+ *   §5.6    Build-phase no-op: during `next build` no pool is created;
+ *           ping() is a no-op and queries throw only if actually executed.
+ *   §10     PROD_DATABASE_URL (mysql://user:pass@host:port/db) is parsed and
+ *           validated BEFORE the driver sees it; malformed values and
+ *           obvious placeholder text fail fast with a human-readable error.
+ *   §16     Pool: MYSQL_POOL_SIZE (default 5) per process, waitForConnections,
+ *           queueLimit 0, enableKeepAlive, 60s idleTimeout.
+ *   §17     multipleStatements: false (SQL-injection safety).
+ *
+ * Storage conventions (unchanged from the previous engine — same column
+ * names, same wire format):
+ *   - table & column names = model & field names (PascalCase tables)
+ *   - BOOLEAN  → TINYINT(1) 0/1
+ *   - DATETIME → BIGINT epoch milliseconds (JS numbers throughout the app)
+ *
+ * No ORM engine, no codegen — pure mysql2.
  */
 
-import Database from 'better-sqlite3'
+import mysql, { type Pool, type PoolConnection } from 'mysql2/promise'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'fs'
 import path from 'path'
 
-// ─── Connection ─────────────────────────────────────────────
+// ─── Build-phase detection (guide §5.6) ────────────────────
 
-function resolveDbFile(): string {
-  const fromEnv = process.env.DB_PATH || process.env.DATABASE_URL
-  if (fromEnv) {
-    const p = fromEnv.replace(/^file:/, '')
-    return path.isAbsolute(p) ? p : path.join(process.cwd(), p)
-  }
-  return path.join(process.cwd(), 'db', 'custom.db')
-}
-
-export const DB_FILE = resolveDbFile()
-
-/**
- * Build-phase DB no-op (deployment-guide §5.6).
- * `next build` evaluates modules that import this file; on a machine without
- * the database we must not touch the real DB file. During the build phase we
- * open an in-memory scratch DB instead — `ping()` still works, but any real
- * query fails with "no such table" (throws only if a query is actually
- * executed). The build command passes NEXT_BUILD=true (guide §6).
- */
 export const isBuildPhase =
   process.env.NEXT_PHASE === 'phase-production-build' ||
   process.env.NEXT_BUILD === 'true'
 
-function open(): Database.Database {
+// ─── Transaction context (per-$transaction dedicated connection) ────
+
+/** AsyncLocalStorage carries the dedicated connection through every await
+ *  inside orm.$transaction() — helpers below transparently pick it up. */
+export const txStorage = new AsyncLocalStorage<{ conn: PoolConnection }>()
+
+// ─── URL parsing + validation (guide §10) ──────────────────
+
+export interface ParsedDbUrl {
+  host: string
+  port: number
+  user: string
+  password: string
+  database: string
+}
+
+let parsedUrlCache: ParsedDbUrl | null = null
+let parsedUrlError: string | null = null
+
+/** Obvious placeholder text that must never reach the driver (guide §10). */
+const PLACEHOLDER_PATTERNS = [
+  /your-mysql-host/i,
+  /your-app-user/i,
+  /^user:password(@|$)/,
+  /change-?me/i,
+  /your-?password/i,
+]
+
+export function parseDatabaseUrl(): ParsedDbUrl {
+  if (parsedUrlCache) return parsedUrlCache
+  if (parsedUrlError) throw new Error(parsedUrlError)
+  const raw = process.env.PROD_DATABASE_URL
+  try {
+    if (!raw) {
+      throw new Error(
+        'PROD_DATABASE_URL is not set. Create a MySQL database in cPanel (guide §7), ' +
+        'then set PROD_DATABASE_URL=mysql://cpuser_appuser:password@localhost:3306/cpuser_yourapp (guide §10).'
+      )
+    }
+    if (!/^mysql2?:\/\//.test(raw)) {
+      throw new Error(
+        `PROD_DATABASE_URL must start with mysql:// (got: "${raw.slice(0, 24)}…"). See guide §7/§10.`
+      )
+    }
+    for (const p of PLACEHOLDER_PATTERNS) {
+      if (p.test(raw)) {
+        throw new Error(
+          'PROD_DATABASE_URL still contains placeholder text — replace it with the real ' +
+          'connection URL from the MySQL Database Wizard (guide §7/§10).'
+        )
+      }
+    }
+    const u = new URL(raw)
+    const database = decodeURIComponent(u.pathname.replace(/^\//, ''))
+    if (!u.username || !database) {
+      throw new Error(
+        'PROD_DATABASE_URL is incomplete — it needs a username, a password and a database ' +
+        'name: mysql://USER:PASSWORD@localhost:3306/DATABASE (guide §10).'
+      )
+    }
+    parsedUrlCache = {
+      host: u.hostname || 'localhost',
+      port: u.port ? Number(u.port) : 3306,
+      user: decodeURIComponent(u.username),
+      password: decodeURIComponent(u.password),
+      database,
+    }
+    return parsedUrlCache
+  } catch (err) {
+    // Remember the human-readable failure (fail fast on every later use).
+    parsedUrlError = err instanceof Error ? err.message : String(err)
+    throw err
+  }
+}
+
+// ─── Pool singleton (guide §16) ─────────────────────────────
+
+const globalForMysql = globalThis as unknown as {
+  __imsMysqlPool?: Pool
+}
+
+export function getPool(): Pool {
+  let pool = globalForMysql.__imsMysqlPool
+  if (pool) return pool
+  const { host, port, user, password, database } = parseDatabaseUrl()
+  const poolSize = Math.max(1, Number(process.env.MYSQL_POOL_SIZE || 5))
+  pool = mysql.createPool({
+    host,
+    port,
+    user,
+    password,
+    database,
+    // §16: pool of 5 per process on shared hosting; queue instead of erroring.
+    connectionLimit: poolSize,
+    maxIdle: poolSize,
+    waitForConnections: true,
+    queueLimit: 0,
+    enableKeepAlive: true,
+    idleTimeout: 60000, // 60s — no cold reconnects (§16)
+    // §17 SQL-injection safety:
+    multipleStatements: false,
+    // SUM()/AVG() over INT/BIGINT come back as DECIMAL — return real numbers.
+    decimalNumbers: true,
+    charset: 'utf8mb4',
+  })
+  globalForMysql.__imsMysqlPool = pool
+  return pool
+}
+
+/** The connection a query must run on: the ambient $transaction connection,
+ *  or the shared pool. Throws during the build phase (§5.6 — no pool there). */
+function target(): Pool | PoolConnection {
   if (isBuildPhase) {
-    // In-memory scratch database — no file side effects during `next build`.
-    const scratch = new Database(':memory:')
-    scratch.pragma('foreign_keys = ON')
-    return scratch
+    throw new Error(
+      'Database queries are not available during `next build` (guide §5.6). ' +
+      'This query executes at runtime only.'
+    )
   }
-  fs.mkdirSync(path.dirname(DB_FILE), { recursive: true })
-  const conn = new Database(DB_FILE)
-  conn.pragma('journal_mode = WAL')
-  conn.pragma('foreign_keys = ON')
-  conn.pragma('busy_timeout = 5000')
-  return conn
+  const store = txStorage.getStore()
+  return store ? store.conn : getPool()
 }
 
-const globalForSqlite = globalThis as unknown as {
-  __imsSqlite?: Database.Database
-  __imsStmtCache?: Map<string, Database.Statement>
+// ─── Query helpers (used by orm.ts) ────────────────────────
+
+export async function all<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = []
+): Promise<T[]> {
+  const [rows] = await target().query(sql, params)
+  return rows as T[]
 }
 
-// NOTE: Turbopack duplicates this module into multiple server chunks (one per
-// route group). The globalThis singleton below is what guarantees ONE native
-// connection + ONE statement cache per process — in dev AND production.
-// (A previous version only stored it when NODE_ENV !== 'production'; the
-// production build tree-shook the assignment away and every chunk opened its
-// own Database, crashing better-sqlite3's napi cleanup hooks.)
-export const sqlite: Database.Database = globalForSqlite.__imsSqlite ?? open()
-globalForSqlite.__imsSqlite = sqlite
-
-/**
- * Cached statement preparation — CRITICAL with better-sqlite3 + Next.js dev/HMR:
- * every `db.prepare()` creates a native statement with an environment cleanup hook.
- * Orphaned statements from stale module evaluations crash the process on GC
- * ("RemoveEnvironmentCleanupHook: (env) != nullptr"). Caching on globalThis keeps
- * one statement per SQL string alive for the whole process — and it's faster.
- */
-export function prepare(sql: string): Database.Statement {
-  let cache = globalForSqlite.__imsStmtCache
-  if (!cache) {
-    cache = new Map()
-    globalForSqlite.__imsStmtCache = cache
-  }
-  let stmt = cache.get(sql)
-  if (!stmt) {
-    stmt = sqlite.prepare(sql)
-    cache.set(sql, stmt)
-  }
-  return stmt
+export async function get<T = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = []
+): Promise<T | null> {
+  const rows = await all<T>(sql, params)
+  return rows.length ? rows[0] : null
 }
 
-export function exec(sql: string): void {
-  sqlite.exec(sql)
+export interface RunResult { insertId: number; affectedRows: number }
+
+export async function run(sql: string, params: unknown[] = []): Promise<RunResult> {
+  const [result] = await target().query(sql, params)
+  const r = result as { insertId?: number; affectedRows?: number }
+  return { insertId: Number(r.insertId ?? 0), affectedRows: Number(r.affectedRows ?? 0) }
 }
 
-export function ping(): boolean {
-  prepare('SELECT 1 AS ok').get()
+/** Health probe (guide §5.4) — no-op during the build phase (§5.6). */
+export async function ping(): Promise<boolean> {
+  if (isBuildPhase) return true
+  await get('SELECT 1 AS ok')
   return true
 }
 
@@ -341,20 +435,6 @@ export const MODELS: Record<string, ModelDef> = {
       items: { kind: 'ToMany', relatedModel: 'StockOutItem', relatedFk: 'recorderId' },
     },
   },
-  StockOutRecorder: {
-    fields: {
-      id: { type: 'int' }, enterpriseId: { type: 'int' }, warehouseId: { type: 'int' },
-      recorderCode: { type: 'string' }, personName: STR, personPhone: STR, personEmail: STR,
-      personAddress: STR, notes: STR, status: { type: 'string', default: 'pending' },
-      personUserId: INTN, createdAt: DT, updatedAt: DT,
-    },
-    relations: {
-      enterprise: { kind: 'toOne', fk: 'enterpriseId', relatedModel: 'Enterprise' },
-      warehouse: { kind: 'toOne', fk: 'warehouseId', relatedModel: 'Warehouse' },
-      personUser: { kind: 'toOne', fk: 'personUserId', relatedModel: 'User' },
-      items: { kind: 'ToMany', relatedModel: 'StockOutItem', relatedFk: 'recorderId' },
-    },
-  },
   StockOutItem: {
     fields: {
       id: { type: 'int' }, recorderId: { type: 'int' }, productId: { type: 'int' },
@@ -470,9 +550,11 @@ export const MODELS: Record<string, ModelDef> = {
 // ─── Migrations (idempotent, additive-only — deployment-guide §5.5) ─────────
 //
 // SQL files live in migrations/*.sql (sorted alphabetically) — the same folder
-// scripts/migrate.js (plain-node CLI) and the deploy archive ship. Statements
-// use IF NOT EXISTS wherever SQLite supports it; the runner additionally
-// tolerates "duplicate column name" errors so re-runs are safe.
+// scripts/migrate.js (plain-node CLI) and the deploy archive ship. DDL is
+// MySQL/MariaDB dialect: CREATE TABLE IF NOT EXISTS everywhere; index/column
+// additions rely on the runner tolerating "Duplicate column name" (ER 1060)
+// and "Duplicate key name" (ER 1061) so re-runs are safe on MySQL 5.7/8 and
+// MariaDB 10.4+ alike.
 
 const MIGRATIONS_DIR = path.join(process.cwd(), 'migrations')
 
@@ -491,50 +573,72 @@ function loadMigrations(): Migration[] {
   }))
 }
 
-/** A migration statement that fails because the column already exists is OK
- *  (SQLite has no IF NOT EXISTS for ALTER TABLE ADD COLUMN). */
-const ERRORS_OK = ['duplicate column name']
+/** MySQL error codes that mean "already applied" — safe to skip (idempotent
+ *  re-runs; MySQL has no IF NOT EXISTS for ALTER TABLE ADD COLUMN / indexes). */
+const ERRORS_OK: Array<{ code?: string; message: string }> = [
+  { code: 'ER_DUP_FIELDNAME', message: 'duplicate column name' },   // 1060
+  { code: 'ER_DUP_KEYNAME', message: 'duplicate key name' },        // 1061
+  { code: 'ER_TABLE_EXISTS_ERROR', message: 'already exists' },     // 1050
+]
 
-export function runMigrations(): { applied: string[]; skipped: string[] } {
-  exec(`CREATE TABLE IF NOT EXISTS "schema_migrations" (
-    "version" TEXT PRIMARY KEY,
-    "applied_at" DATETIME NOT NULL
-  )`)
-  const applied = new Set<string>(
-    (prepare('SELECT version FROM schema_migrations').all() as { version: string }[]).map(r => r.version)
+function isToleratedMigrationError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string; errno?: number }
+  if (e.errno === 1060 || e.errno === 1061 || e.errno === 1050) return true
+  if (e.code && ERRORS_OK.some(ok => ok.code === e.code)) return true
+  const msg = (e.message || String(err)).toLowerCase()
+  return ERRORS_OK.some(ok => msg.includes(ok.message))
+}
+
+export async function runMigrations(): Promise<{ applied: string[]; skipped: string[] }> {
+  if (isBuildPhase) return { applied: [], skipped: [] }
+  const pool = getPool()
+  await pool.query(
+    'CREATE TABLE IF NOT EXISTS `schema_migrations` (' +
+    '`version` VARCHAR(255) NOT NULL PRIMARY KEY, ' +
+    '`applied_at` DATETIME(3) NOT NULL' +
+    ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
   )
+  const [rows] = await pool.query<mysql.RowDataPacket[]>(
+    'SELECT `version` FROM `schema_migrations`'
+  )
+  const applied = new Set<string>(rows.map(r => String(r.version)))
   const nowApplied: string[] = []
   const skipped: string[] = []
-  const insert = prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)')
   for (const m of loadMigrations()) {
     if (applied.has(m.version)) { skipped.push(m.version); continue }
-    // Raw BEGIN/COMMIT — avoids better-sqlite3 native Transaction objects
-    // (cleanup-hook lifecycle issues under Next.js dev HMR).
-    exec('BEGIN IMMEDIATE')
+    const conn = await pool.getConnection()
     try {
+      await conn.beginTransaction()
       for (const stmt of m.statements) {
         try {
-          exec(stmt)
+          await conn.query(stmt)
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (!ERRORS_OK.some(ok => msg.toLowerCase().includes(ok))) throw err
+          if (!isToleratedMigrationError(err)) throw err
         }
       }
-      insert.run(m.version, Date.now())
-      exec('COMMIT')
+      await conn.query(
+        'INSERT INTO `schema_migrations` (`version`, `applied_at`) VALUES (?, NOW(3))',
+        [m.version]
+      )
+      await conn.commit()
     } catch (err) {
-      try { exec('ROLLBACK') } catch { /* nothing to roll back */ }
+      try { await conn.rollback() } catch { /* nothing to roll back */ }
+      conn.release()
       throw err
     }
+    conn.release()
     nowApplied.push(m.version)
   }
   return { applied: nowApplied, skipped }
 }
 
 /** True when the DB has all base tables (used by health endpoint). */
-export function schemaReady(): boolean {
-  const row = prepare(
-    "SELECT count(*) AS c FROM sqlite_master WHERE type='table' AND name IN ('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment')"
-  ).get() as { c: number }
-  return row.c === 6
+export async function schemaReady(): Promise<boolean> {
+  if (isBuildPhase) return false
+  const row = await get<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM information_schema.tables " +
+    "WHERE table_schema = DATABASE() AND table_name IN " +
+    "('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment')"
+  )
+  return Number(row?.c ?? 0) === 6
 }

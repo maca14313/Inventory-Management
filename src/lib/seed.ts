@@ -1,7 +1,7 @@
 /**
- * Demo data seeder — plain SQLite (better-sqlite3).
+ * Demo data seeder — MySQL (mysql2) via the ORM client.
  *
- * Uses the SQLite ORM client (orm.ts) and the
+ * Uses the MySQL ORM client (orm.ts) and the
  * domain layer so Lots/FIFO/stock behave identically. Runs automatically at
  * app startup (src/instrumentation.ts) ONLY when the User table is empty —
  * i.e. first deploy / fresh database (deployment-guide §12 first-run setup).
@@ -25,8 +25,7 @@ export async function seedDemoData(): Promise<void> {
   console.log('[seed] Seeding IMS database…')
 
   // ─── Wipe existing data ────────────────────────────────
-  const wipe = sqlite_wipe()
-  void wipe
+  await wipeDatabase()
 
   // ─── Enterprises ───────────────────────────────────────
   const acme = await orm.enterprise.create({
@@ -309,7 +308,7 @@ export async function seedDemoData(): Promise<void> {
 }
 
 /** Wipe all data (order matters — children first). Kept as a helper for reset flows. */
-function sqlite_wipe(): void {
+async function wipeDatabase(): Promise<void> {
   const tables = [
     'AuditLog', 'NonReturnable', 'NonReturnableRecorder', 'Return', 'ReturnRecorder',
     'StockOutItem', 'StockOutRecorder', 'StockInItem', 'StockInRecorder',
@@ -318,7 +317,7 @@ function sqlite_wipe(): void {
     'Warehouse', 'Branch', 'Feature', 'Enterprise',
   ]
   for (const t of tables) {
-    try { (orm as any)[t.charAt(0).toLowerCase() + t.slice(1)].deleteMany({}) } catch { /* table may not exist yet */ }
+    try { await (orm as any)[t.charAt(0).toLowerCase() + t.slice(1)].deleteMany({}) } catch { /* table may not exist yet */ }
   }
 }
 

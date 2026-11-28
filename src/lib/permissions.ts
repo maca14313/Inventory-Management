@@ -500,7 +500,7 @@ export async function seedDefaultPermissions(
       seen.set(r.ability, { ...r })
     }
   }
-  // SQLite doesn't support skipDuplicates, so delete existing rows first then create
+  // skipDuplicates emulation: delete existing rows first, then create
   await orm.userPermission.deleteMany({ where: { userId } })
   await orm.userPermission.createMany({
     data: Array.from(seen.values()),

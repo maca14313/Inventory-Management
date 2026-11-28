@@ -1,23 +1,37 @@
 /**
- * orm.ts — tiny typed query engine over better-sqlite3 (plain SQLite).
+ * orm.ts — tiny typed query engine over mysql2 (MySQL / MariaDB).
  *
  * The domain layer (db.ts), permissions.ts, attachments.ts and all API routes
  * use this one client with a chainable model API:
  *
- *   orm.user.findMany({ where, include, orderBy, take, skip })
- *   orm.stock.update({ where: { id }, data: { quantity: { increment: 2 } } })
- *   orm.userPermission.upsert({ where: { userId_ability: {...} }, create, update })
- *   orm.$transaction(async (tx) => { ... })
+ *   await orm.user.findMany({ where, include, orderBy, take, skip })
+ *   await orm.stock.update({ where: { id }, data: { quantity: { increment: 2 } } })
+ *   await orm.userPermission.upsert({ where: { userId_ability: {...} }, create, update })
+ *   await orm.$transaction(async (tx) => { ... })
  *
- * Storage conventions:
+ * Storage conventions (identical wire format to the previous engine):
  *   - table & column names = model & field names (PascalCase tables)
- *   - BOOLEAN  → INTEGER 0/1
- *   - DATETIME → INTEGER epoch milliseconds
+ *   - BOOLEAN  → TINYINT(1) 0/1
+ *   - DATETIME → BIGINT epoch milliseconds
  *
- * 100% free of ORM packages, engines, or codegen — pure better-sqlite3.
+ * Deployment-guide compliance: every query runs through the shared pool from
+ * ./mysql (§10/§16 pool settings); $transaction checks out a dedicated
+ * connection and binds it via AsyncLocalStorage so the domain layer never
+ * touches connection plumbing. 100% free of ORM packages, engines, or
+ * codegen — pure mysql2.
  */
 
-import { prepare as dbPrepare, MODELS, type ModelDef, type FieldDef, type RelationDef } from './sqlite'
+import {
+  all as dbAll,
+  get as dbGet,
+  run as dbRun,
+  getPool,
+  txStorage,
+  MODELS,
+  type ModelDef,
+  type FieldDef,
+  type RelationDef,
+} from './mysql'
 
 // ─── Errors ─────────────────────────────────────────────────
 
@@ -72,7 +86,7 @@ function fromDb(field: FieldDef, value: unknown): unknown {
 
 function getModel(name: string): ModelDef {
   const m = MODELS[name]
-  if (!m) throw new OrmError('ORM_UNDEFINED_MODEL', `Model "${name}" is not defined in the SQLite schema`)
+  if (!m) throw new OrmError('ORM_UNDEFINED_MODEL', `Model "${name}" is not defined in the MySQL schema`)
   return m
 }
 
@@ -83,7 +97,7 @@ interface Compiled { sql: string; params: unknown[] }
 function compileCondition(model: string, field: string, cond: unknown, out: Compiled): void {
   const def = getModel(model)
   const f = def.fields[field]
-  const col = `"${field}"`
+  const q = (name: string) => '`' + name + '`'
 
   // Relation filters: { some: {...} }, { every: {...} } (every approximated as some+count check is
   // not used in this codebase — only `some` is; every/none throw for clarity).
@@ -94,11 +108,11 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
       if ('some' in c) {
         const sub = compileWhere(rel.relatedModel!, c.some as Record<string, unknown>)
         if (rel.kind === 'toMany') {
-          out.sql += ` EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."${rel.relatedFk}" = "${model}"."id" AND ${sub.sql})`
+          out.sql += ` EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q(rel.relatedFk!)} = ${q(model)}.${q('id')} AND ${sub.sql})`
           out.params.push(...sub.params)
         } else {
           const sub2 = compileWhere(rel.relatedModel!, c.some as Record<string, unknown>)
-          out.sql += ` EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."id" = "${model}"."${rel.fk}" AND ${sub2.sql})`
+          out.sql += ` EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q('id')} = ${q(model)}.${q(rel.fk!)} AND ${sub2.sql})`
           out.params.push(...sub2.params)
         }
         return
@@ -106,9 +120,9 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
       if ('none' in c) {
         const sub = compileWhere(rel.relatedModel!, c.none as Record<string, unknown>)
         if (rel.kind === 'toMany') {
-          out.sql += ` NOT EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."${rel.relatedFk}" = "${model}"."id" AND ${sub.sql})`
+          out.sql += ` NOT EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q(rel.relatedFk!)} = ${q(model)}.${q('id')} AND ${sub.sql})`
         } else {
-          out.sql += ` NOT EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."id" = "${model}"."${rel.fk}" AND ${sub.sql})`
+          out.sql += ` NOT EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q('id')} = ${q(model)}.${q(rel.fk!)} AND ${sub.sql})`
         }
         out.params.push(...sub.params)
         return
@@ -116,7 +130,7 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
       if ('every' in c) {
         const sub = compileWhere(rel.relatedModel!, c.every as Record<string, unknown>)
         if (rel.kind === 'toMany') {
-          out.sql += ` (SELECT count(*) FROM "${rel.relatedModel}" AS _sub WHERE _sub."${rel.relatedFk}" = "${model}"."id") = 0 OR (SELECT count(*) FROM "${rel.relatedModel}" AS _sub WHERE _sub."${rel.relatedFk}" = "${model}"."id" AND NOT (${sub.sql})) = 0`
+          out.sql += ` (SELECT count(*) FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q(rel.relatedFk!)} = ${q(model)}.${q('id')}) = 0 OR (SELECT count(*) FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q(rel.relatedFk!)} = ${q(model)}.${q('id')} AND NOT (${sub.sql})) = 0`
         } else {
           out.sql += ` 1=1`
         }
@@ -128,31 +142,23 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
         // explicit to-one filter: { relation: { is: {...} } }
         const sub = compileWhere(rel.relatedModel!, (c.is as Record<string, unknown>) ?? {})
         if (rel.kind === 'toOne') {
-          out.sql += ` EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."id" = "${model}"."${rel.fk}" AND ${sub.sql})`
+          out.sql += ` EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q('id')} = ${q(model)}.${q(rel.fk!)} AND ${sub.sql})`
         } else {
-          out.sql += ` EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."${rel.relatedFk}" = "${model}"."id" AND ${sub.sql})`
+          out.sql += ` EXISTS (SELECT 1 FROM ${q(rel.relatedModel!)} AS _sub WHERE _sub.${q(rel.relatedFk!)} = ${q(model)}.${q('id')} AND ${sub.sql})`
         }
         out.params.push(...sub.params)
         return
       }
-      // Plain object on a relation → IMPLIED to-one filter:
-      //   toOne:  { attachment: { branchId: 5 } }  → related row matches sub-where
-      //   toMany: { relation: { ... } } requires an explicit some/every/none operator
-      if (rel.kind === 'toOne') {
-        const sub = compileWhere(rel.relatedModel!, c)
-        out.sql += ` EXISTS (SELECT 1 FROM "${rel.relatedModel}" AS _sub WHERE _sub."id" = "${model}"."${rel.fk}" AND ${sub.sql})`
-        out.params.push(...sub.params)
-        return
-      }
     }
+    if (field === 'AND' || field === 'OR' || field === 'NOT') return // handled by compileWhere
     throw new OrmError('ORM_INVALID_QUERY', `Unknown field "${field}" on model "${model}"`)
   }
 
   // Direct value (equality / null)
   if (cond === null || typeof cond !== 'object' || cond instanceof Date) {
-    if (cond === null) { out.sql += `${col} IS NULL`; return }
-    if (cond instanceof Date) { out.sql += `${col} = ?`; out.params.push(toDb(f, cond)); return }
-    out.sql += `${col} = ?`; out.params.push(toDb(f, cond)); return
+    if (cond === null) { out.sql += `${q(field)} IS NULL`; return }
+    if (cond instanceof Date) { out.sql += `${q(field)} = ?`; out.params.push(toDb(f, cond)); return }
+    out.sql += `${q(field)} = ?`; out.params.push(toDb(f, cond)); return
   }
 
   const c = cond as Record<string, unknown>
@@ -163,8 +169,8 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
   for (const op of ops) {
     switch (op) {
       case 'equals': {
-        if (c[op] === null) parts.push(`${col} IS NULL`)
-        else { parts.push(`${col} = ?`); params.push(toDb(f, c[op])) }
+        if (c[op] === null) parts.push(`${q(field)} IS NULL`)
+        else { parts.push(`${q(field)} = ?`); params.push(toDb(f, c[op])) }
         break
       }
       case 'in': {
@@ -172,9 +178,9 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
         if (arr.length === 0) { parts.push('1=0'); break }
         const hasNull = arr.includes(null)
         const nonNull = arr.filter(v => v !== null)
-        if (nonNull.length === 0) parts.push(`${col} IS NULL`)
+        if (nonNull.length === 0) parts.push(`${q(field)} IS NULL`)
         else {
-          parts.push(`${col} IN (${nonNull.map(() => '?').join(', ')})${hasNull ? ` OR ${col} IS NULL` : ''}`)
+          parts.push(`(${q(field)} IN (${nonNull.map(() => '?').join(', ')})${hasNull ? ` OR ${q(field)} IS NULL` : ''})`)
           for (const v of nonNull) params.push(toDb(f, v))
         }
         break
@@ -185,53 +191,51 @@ function compileCondition(model: string, field: string, cond: unknown, out: Comp
         const hasNull = arr.includes(null)
         const nonNull = arr.filter(v => v !== null)
         if (nonNull.length > 0) {
-          parts.push(`${col} NOT IN (${nonNull.map(() => '?').join(', ')})`)
+          parts.push(`${q(field)} NOT IN (${nonNull.map(() => '?').join(', ')})`)
           for (const v of nonNull) params.push(toDb(f, v))
         }
-        if (hasNull) parts.push(`${col} IS NOT NULL`)
+        if (hasNull) parts.push(`${q(field)} IS NOT NULL`)
         break
       }
       case 'contains': {
-        // SQLite `contains` is case-SENSITIVE here → instr() (not LIKE).
-        parts.push(`instr(CAST(${col} AS TEXT), CAST(? AS TEXT)) > 0`)
+        // Case-sensitive substring match (byte comparison, regardless of collation).
+        parts.push(`INSTR(CAST(${q(field)} AS BINARY), ?) > 0`)
         params.push(String(c[op]))
         break
       }
       case 'containsInsensitive': {
-        parts.push(`lower(CAST(${col} AS TEXT)) LIKE lower(CAST('%' || ? || '%' AS TEXT))`)
+        parts.push(`LOWER(${q(field)}) LIKE CONCAT('%', LOWER(?), '%')`)
         params.push(String(c[op]))
         break
       }
       case 'startsWith': {
-        parts.push(`${col} LIKE ?`)
-        params.push(`${String(c[op])}%`)
+        parts.push(`${q(field)} LIKE CONCAT(?, '%')`)
+        params.push(String(c[op]))
         break
       }
       case 'endsWith': {
-        parts.push(`${col} LIKE ?`)
-        params.push(`%${String(c[op])}`)
+        parts.push(`${q(field)} LIKE CONCAT('%', ?)`)
+        params.push(String(c[op]))
         break
       }
       case 'gt': case 'gte': case 'lt': case 'lte': {
         const sym = { gt: '>', gte: '>=', lt: '<', lte: '<=' }[op]
-        parts.push(`${col} ${sym} ?`)
+        parts.push(`${q(field)} ${sym} ?`)
         params.push(toDb(f, c[op]))
         break
       }
       case 'not': {
         const v = c[op]
-        if (v === null) parts.push(`${col} IS NOT NULL`)
+        if (v === null) parts.push(`${q(field)} IS NOT NULL`)
         else if (typeof v === 'object' && !(v instanceof Date)) {
           const sub = compileCondition(model, field, v, { sql: '', params: [] })
           parts.push(`NOT (${sub.sql})`)
-          for (let i = 0; i < sub.params.length; i++) params.push(undefined) // placeholder consumed below
-          params.length -= sub.params.length
           params.push(...sub.params)
-        } else { parts.push(`${col} <> ?`); params.push(toDb(f, v)) }
+        } else { parts.push(`${q(field)} <> ?`); params.push(toDb(f, v)) }
         break
       }
       case 'isSet': {
-        parts.push(c[op] ? `${col} IS NOT NULL` : `${col} IS NULL`)
+        parts.push(c[op] ? `${q(field)} IS NOT NULL` : `${q(field)} IS NULL`)
         break
       }
       case 'mode':
@@ -287,7 +291,7 @@ function mapRow(model: string, row: Record<string, unknown>): Record<string, unk
 
 type Shape = Record<string, unknown>
 
-function applyShape(model: string, row: Record<string, unknown>, select?: Shape, include?: Shape, depth = 0): Record<string, unknown> {
+async function applyShape(model: string, row: Record<string, unknown>, select?: Shape, include?: Shape, depth = 0): Promise<Record<string, unknown>> {
   const def = getModel(model)
   let result = row
 
@@ -314,14 +318,22 @@ function applyShape(model: string, row: Record<string, unknown>, select?: Shape,
       if (fkVal === null || fkVal === undefined) {
         result[relName] = null
       } else {
-        const related = dbPrepare(`SELECT * FROM "${rel.relatedModel}" WHERE "id" = ?`).get(fkVal) as Record<string, unknown> | undefined
+        const related = await dbGet<Record<string, unknown>>(
+          `SELECT * FROM \`${rel.relatedModel}\` WHERE \`id\` = ?`, [fkVal]
+        )
         result[relName] = related
-          ? applyShape(rel.relatedModel, mapRow(rel.relatedModel, related), nestedSelect, nestedInclude, depth + 1)
+          ? await applyShape(rel.relatedModel, mapRow(rel.relatedModel, related), nestedSelect, nestedInclude, depth + 1)
           : null
       }
     } else if (rel.kind === 'ToMany' && rel.relatedModel) {
-      const rows = dbPrepare(`SELECT * FROM "${rel.relatedModel}" WHERE "${rel.relatedFk}" = ? ORDER BY "id" ASC`).all(row.id) as Record<string, unknown>[]
-      result[relName] = rows.map(r => applyShape(rel.relatedModel, mapRow(rel.relatedModel, r), nestedSelect, nestedInclude, depth + 1))
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM \`${rel.relatedModel}\` WHERE \`${rel.relatedFk}\` = ? ORDER BY \`id\` ASC`, [row.id]
+      )
+      const shaped: Record<string, unknown>[] = []
+      for (const r of rows) {
+        shaped.push(await applyShape(rel.relatedModel, mapRow(rel.relatedModel, r), nestedSelect, nestedInclude, depth + 1))
+      }
+      result[relName] = shaped
     }
   }
   return result
@@ -348,7 +360,6 @@ interface CreateManyArgs { data: Record<string, unknown>[]; skipDuplicates?: boo
 interface UpdateManyArgs { where: Record<string, unknown>; data: Record<string, unknown> }
 
 function uniqueWhereToFind(model: string, where: Record<string, unknown>): Record<string, unknown> {
-  const def = getModel(model)
   const keys = Object.keys(where)
   if (keys.length === 1) {
     const k = keys[0]
@@ -368,7 +379,7 @@ function orderClause(model: string, orderBy?: FindArgs['orderBy']): string {
   const arr = Array.isArray(orderBy) ? orderBy : [orderBy]
   const def = getModel(model)
   const clauses = arr
-    .map(ob => Object.entries(ob).map(([f, dir]) => (def.fields[f] ? `"${f}" ${dir === 'desc' ? 'DESC' : 'ASC'}` : '')).filter(Boolean))
+    .map(ob => Object.entries(ob).map(([f, dir]) => (def.fields[f] ? `\`${f}\` ${dir === 'desc' ? 'DESC' : 'ASC'}` : '')).filter(Boolean))
     .flat()
   return clauses.length ? ` ORDER BY ${clauses.join(', ')}` : ''
 }
@@ -377,103 +388,117 @@ function buildData(model: string, data: Record<string, unknown>): { cols: string
   const def = getModel(model)
   const cols: string[] = []
   const vals: unknown[] = []
-  const now = Date.now()
   for (const [k, v] of Object.entries(data)) {
     const f = def.fields[k]
     if (!f || v === undefined) continue
-    cols.push(`"${k}"`)
+    cols.push(`\`${k}\``)
     vals.push(toDb(f, v))
   }
   return { cols, vals }
 }
 
+function applyDefaults(model: string, cols: string[], vals: unknown[]): void {
+  const def = getModel(model)
+  const now = Date.now()
+  if (def.fields.updatedAt && !cols.includes('`updatedAt`')) { cols.push('`updatedAt`'); vals.push(now) }
+  if (def.fields.createdAt && !cols.includes('`createdAt`')) { cols.push('`createdAt`'); vals.push(now) }
+  // fill remaining client-side defaults
+  for (const [fname, fdef] of Object.entries(def.fields)) {
+    if (fname === 'id') continue
+    if (cols.includes(`\`${fname}\``)) continue
+    if (fdef.default !== undefined) { cols.push(`\`${fname}\``); vals.push(toDb(fdef, fdef.default)) }
+  }
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  const e = err as { code?: string; errno?: number; message?: string }
+  return e?.code === 'ER_DUP_ENTRY' || e?.errno === 1062 ||
+    /duplicate entry/i.test(String(e?.message || ''))
+}
+
 function makeModelClient(model: string) {
   const def = getModel(model)
 
-  function findRows(args: FindArgs): { rows: Record<string, unknown>[]; whereSql: string } {
-    const w = compileWhere(model, args.where)
-    const order = orderClause(model, args.orderBy)
-    const limit = args.take !== undefined ? ` LIMIT ${Math.max(0, args.take)}` : ''
-    const offset = args.skip !== undefined ? ` OFFSET ${Math.max(0, args.skip)}` : ''
-    const rows = dbPrepare(`SELECT * FROM "${model}" WHERE ${w.sql}${order}${limit}${offset}`).all(...w.params) as Record<string, unknown>[]
-    return { rows, whereSql: w.sql }
-  }
-
-  function applyDistinct(rows: Record<string, unknown>[], distinct?: string[]): Record<string, unknown>[] {
-    if (!distinct || distinct.length === 0) return rows
-    const seen = new Set<string>()
-    const out: Record<string, unknown>[] = []
-    for (const r of rows) {
-      const key = distinct.map(d => String(r[d])).join('\u0000')
-      if (!seen.has(key)) { seen.add(key); out.push(r) }
-    }
-    return out
+  async function findRow(where: Record<string, unknown> | undefined): Promise<Record<string, unknown> | undefined> {
+    const w = compileWhere(model, where)
+    return dbGet<Record<string, unknown>>(`SELECT * FROM \`${model}\` WHERE ${w.sql} LIMIT 1`, w.params)
   }
 
   return {
-    findUnique: (args: { where: Record<string, unknown>; select?: Shape; include?: Shape }) => {
+    findUnique: async (args: { where: Record<string, unknown>; select?: Shape; include?: Shape }) => {
       const findWhere = uniqueWhereToFind(model, args.where)
-      const w = compileWhere(model, findWhere)
-      const row = dbPrepare(`SELECT * FROM "${model}" WHERE ${w.sql} LIMIT 1`).get(...w.params) as Record<string, unknown> | undefined
+      const row = await findRow(findWhere)
       if (!row) return null
       return applyShape(model, mapRow(model, row), args.select, args.include)
     },
-    findFirst: (args: FindArgs = {}) => {
-      const { rows } = findRows({ ...args, take: 1 })
+    findFirst: async (args: FindArgs = {}) => {
+      const w = compileWhere(model, args.where)
+      const order = orderClause(model, args.orderBy)
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM \`${model}\` WHERE ${w.sql}${order} LIMIT 1`, w.params
+      )
       if (rows.length === 0) return null
       return applyShape(model, mapRow(model, rows[0]), args.select, args.include)
     },
-    findMany: (args: FindArgs = {}) => {
-      const { rows } = findRows(args)
-      return applyDistinct(rows, args.distinct).map(r => applyShape(model, mapRow(model, r), args.select, args.include))
-    },
-    create: (args: CreateArgs) => {
-      const { cols, vals } = buildData(model, args.data)
-      const now = Date.now()
-      if (def.fields.updatedAt && !cols.includes('"updatedAt"')) { cols.push('"updatedAt"'); vals.push(now) }
-      if (def.fields.createdAt && !cols.includes('"createdAt"')) { cols.push('"createdAt"'); vals.push(now) }
-      // fill remaining client-side defaults
-      for (const [fname, fdef] of Object.entries(def.fields)) {
-        if (fname === 'id') continue
-        if (cols.includes(`"${fname}"`)) continue
-        if (fdef.default !== undefined) { cols.push(`"${fname}"`); vals.push(toDb(fdef, fdef.default)) }
+    findMany: async (args: FindArgs = {}) => {
+      const w = compileWhere(model, args.where)
+      const order = orderClause(model, args.orderBy)
+      const limit = args.take !== undefined ? ` LIMIT ${Math.max(0, args.take)}` : ''
+      const offset = args.skip !== undefined ? ` OFFSET ${Math.max(0, args.skip)}` : ''
+      let rows = await dbAll<Record<string, unknown>>(
+        `SELECT * FROM \`${model}\` WHERE ${w.sql}${order}${limit}${offset}`, w.params
+      )
+      // distinct (client-side, like the previous engine)
+      if (args.distinct && args.distinct.length > 0) {
+        const seen = new Set<string>()
+        const out: Record<string, unknown>[] = []
+        for (const r of rows) {
+          const key = args.distinct.map(d => String(r[d])).join('\u0000')
+          if (!seen.has(key)) { seen.add(key); out.push(r) }
+        }
+        rows = out
       }
-      const ph = cols.map(() => '?').join(', ')
-      const sql = `INSERT INTO "${model}" (${cols.join(', ')}) VALUES (${ph})`
-      const info = dbPrepare(sql).run(...vals)
-      const id = info.lastInsertRowid as number
-      const row = dbPrepare(`SELECT * FROM "${model}" WHERE "id" = ?`).get(id) as Record<string, unknown>
-      return applyShape(model, mapRow(model, row), args.select, args.include)
+      const shaped: Record<string, unknown>[] = []
+      for (const r of rows) {
+        shaped.push(await applyShape(model, mapRow(model, r), args.select, args.include))
+      }
+      return shaped
     },
-    createMany: (args: CreateManyArgs) => {
+    create: async (args: CreateArgs) => {
+      const { cols, vals } = buildData(model, args.data)
+      applyDefaults(model, cols, vals)
+      const ph = cols.map(() => '?').join(', ')
+      const sql = `INSERT INTO \`${model}\` (${cols.join(', ')}) VALUES (${ph})`
+      const info = await dbRun(sql, vals)
+      const row = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM \`${model}\` WHERE \`id\` = ?`, [info.insertId]
+      )
+      return applyShape(model, mapRow(model, row!), args.select, args.include)
+    },
+    createMany: async (args: CreateManyArgs) => {
       let n = 0
-      runInTransaction(() => {
+      await inTransaction(async () => {
         for (const d of args.data) {
           const { cols, vals } = buildData(model, d)
-          const now = Date.now()
-          if (def.fields.updatedAt && !cols.includes('"updatedAt"')) { cols.push('"updatedAt"'); vals.push(now) }
-          if (def.fields.createdAt && !cols.includes('"createdAt"')) { cols.push('"createdAt"'); vals.push(now) }
-          for (const [fname, fdef] of Object.entries(def.fields)) {
-            if (fname === 'id') continue
-            if (cols.includes(`"${fname}"`)) continue
-            if (fdef.default !== undefined) { cols.push(`"${fname}"`); vals.push(toDb(fdef, fdef.default)) }
-          }
+          applyDefaults(model, cols, vals)
           const ph = cols.map(() => '?').join(', ')
           try {
-            dbPrepare(`INSERT ${args.skipDuplicates ? 'OR IGNORE' : ''} INTO "${model}" (${cols.join(', ')}) VALUES (${ph})`).run(...vals)
+            await dbRun(
+              `INSERT ${args.skipDuplicates ? 'IGNORE' : ''} INTO \`${model}\` (${cols.join(', ')}) VALUES (${ph})`,
+              vals
+            )
             n++
           } catch (err) {
-            if (args.skipDuplicates && err instanceof Error && /UNIQUE constraint/.test(err.message)) continue
+            if (args.skipDuplicates && isUniqueViolation(err)) continue
             throw err
           }
         }
       })
       return { count: n }
     },
-    update: (args: UpdateArgs) => {
+    update: async (args: UpdateArgs) => {
       const findWhere = uniqueWhereToFind(model, args.where)
-      const w = compileWhere(model, findWhere)
-      const existing = dbPrepare(`SELECT * FROM "${model}" WHERE ${w.sql} LIMIT 1`).get(...w.params) as Record<string, unknown> | undefined
+      const existing = await findRow(findWhere)
       if (!existing) throw new OrmError('ORM_RECORD_NOT_FOUND', `An operation failed because it depends on one or more records that were required but not found (${model})`)
       const sets: string[] = []
       const params: unknown[] = []
@@ -483,21 +508,23 @@ function makeModelClient(model: string) {
         if (v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
           const op = Object.keys(v as Record<string, unknown>)[0]
           const amount = (v as Record<string, number>)[op]
-          if (op === 'increment') { sets.push(`"${k}" = "${k}" + ?`); params.push(amount); continue }
-          if (op === 'decrement') { sets.push(`"${k}" = "${k}" - ?`); params.push(amount); continue }
-          if (op === 'multiply') { sets.push(`"${k}" = "${k}" * ?`); params.push(amount); continue }
-          if (op === 'set') { sets.push(`"${k}" = ?`); params.push(toDb(f, (v as Record<string, unknown>).set)); continue }
+          if (op === 'increment') { sets.push(`\`${k}\` = \`${k}\` + ?`); params.push(amount); continue }
+          if (op === 'decrement') { sets.push(`\`${k}\` = \`${k}\` - ?`); params.push(amount); continue }
+          if (op === 'multiply') { sets.push(`\`${k}\` = \`${k}\` * ?`); params.push(amount); continue }
+          if (op === 'set') { sets.push(`\`${k}\` = ?`); params.push(toDb(f, (v as Record<string, unknown>).set)); continue }
         }
-        sets.push(`"${k}" = ?`)
+        sets.push(`\`${k}\` = ?`)
         params.push(toDb(f, v))
       }
-      if (def.fields.updatedAt) { sets.push('"updatedAt" = ?'); params.push(Date.now()) }
+      if (def.fields.updatedAt) { sets.push('`updatedAt` = ?'); params.push(Date.now()) }
       params.push(existing.id)
-      dbPrepare(`UPDATE "${model}" SET ${sets.join(', ')} WHERE "id" = ?`).run(...params)
-      const row = dbPrepare(`SELECT * FROM "${model}" WHERE "id" = ?`).get(existing.id) as Record<string, unknown>
-      return applyShape(model, mapRow(model, row), args.select, args.include)
+      await dbRun(`UPDATE \`${model}\` SET ${sets.join(', ')} WHERE \`id\` = ?`, params)
+      const row = await dbGet<Record<string, unknown>>(
+        `SELECT * FROM \`${model}\` WHERE \`id\` = ?`, [existing.id]
+      )
+      return applyShape(model, mapRow(model, row!), args.select, args.include)
     },
-    updateMany: (args: UpdateManyArgs) => {
+    updateMany: async (args: UpdateManyArgs) => {
       const w = compileWhere(model, args.where)
       const sets: string[] = []
       const params: unknown[] = []
@@ -507,49 +534,47 @@ function makeModelClient(model: string) {
         if (v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Date)) {
           const op = Object.keys(v as Record<string, unknown>)[0]
           const amount = (v as Record<string, number>)[op]
-          if (op === 'increment') { sets.push(`"${k}" = "${k}" + ?`); params.push(amount); continue }
-          if (op === 'decrement') { sets.push(`"${k}" = "${k}" - ?`); params.push(amount); continue }
+          if (op === 'increment') { sets.push(`\`${k}\` = \`${k}\` + ?`); params.push(amount); continue }
+          if (op === 'decrement') { sets.push(`\`${k}\` = \`${k}\` - ?`); params.push(amount); continue }
         }
-        sets.push(`"${k}" = ?`)
+        sets.push(`\`${k}\` = ?`)
         params.push(toDb(f, v))
       }
-      if (def.fields.updatedAt) { sets.push('"updatedAt" = ?'); params.push(Date.now()) }
-      const info = dbPrepare(`UPDATE "${model}" SET ${sets.join(', ')} WHERE ${w.sql}`).run(...params, ...w.params)
-      return { count: info.changes }
+      if (def.fields.updatedAt) { sets.push('`updatedAt` = ?'); params.push(Date.now()) }
+      const info = await dbRun(`UPDATE \`${model}\` SET ${sets.join(', ')} WHERE ${w.sql}`, params)
+      return { count: info.affectedRows }
     },
-    delete: (args: DeleteArgs) => {
+    delete: async (args: DeleteArgs) => {
       const findWhere = uniqueWhereToFind(model, args.where)
-      const w = compileWhere(model, findWhere)
-      const existing = dbPrepare(`SELECT * FROM "${model}" WHERE ${w.sql} LIMIT 1`).get(...w.params) as Record<string, unknown> | undefined
+      const existing = await findRow(findWhere)
       if (!existing) throw new OrmError('ORM_RECORD_NOT_FOUND', `An operation failed because it depends on one or more records that were required but not found (${model})`)
-      dbPrepare(`DELETE FROM "${model}" WHERE "id" = ?`).run(existing.id)
+      await dbRun(`DELETE FROM \`${model}\` WHERE \`id\` = ?`, [existing.id])
       return mapRow(model, existing)
     },
-    deleteMany: (args: { where?: Record<string, unknown> } = {}) => {
+    deleteMany: async (args: { where?: Record<string, unknown> } = {}) => {
       const w = compileWhere(model, args.where)
-      const info = dbPrepare(`DELETE FROM "${model}" WHERE ${w.sql}`).run(...w.params)
-      return { count: info.changes }
+      const info = await dbRun(`DELETE FROM \`${model}\` WHERE ${w.sql}`, w.params)
+      return { count: info.affectedRows }
     },
-    upsert: (args: UpsertArgs) => {
+    upsert: async (args: UpsertArgs) => {
       const findWhere = uniqueWhereToFind(model, args.where)
-      const w = compileWhere(model, findWhere)
-      const existing = dbPrepare(`SELECT * FROM "${model}" WHERE ${w.sql} LIMIT 1`).get(...w.params) as Record<string, unknown> | undefined
+      const existing = await findRow(findWhere)
       if (existing) {
         return makeModelClient(model).update({ where: { id: existing.id }, data: args.update, select: args.select, include: args.include })
       }
       return makeModelClient(model).create({ data: args.create, select: args.select, include: args.include })
     },
-    count: (args: CountArgs = {}) => {
+    count: async (args: CountArgs = {}) => {
       const w = compileWhere(model, args.where)
-      const row = dbPrepare(`SELECT count(*) AS c FROM "${model}" WHERE ${w.sql}`).get(...w.params) as { c: number }
-      return row.c
+      const row = await dbGet<{ c: number }>(`SELECT count(*) AS c FROM \`${model}\` WHERE ${w.sql}`, w.params)
+      return Number(row?.c ?? 0)
     },
-    groupBy: (args: GroupByArgs) => {
+    groupBy: async (args: GroupByArgs) => {
       const w = compileWhere(model, args.where)
-      const byCols = args.by.map(b => `"${b}"`).join(', ')
-      const countCols = args._count ? Object.keys(args._count).map(c => `count("${c}") AS "_count_${c}"`).join(', ') : ''
-      const sql = `SELECT ${byCols}${countCols ? ', ' + countCols : ''} FROM "${model}" WHERE ${w.sql} GROUP BY ${byCols}`
-      const rows = dbPrepare(sql).all(...w.params) as Record<string, unknown>[]
+      const byCols = args.by.map(b => `\`${b}\``).join(', ')
+      const countCols = args._count ? Object.keys(args._count).map(c => `count(\`${c}\`) AS \`_count_${c}\``).join(', ') : ''
+      const sql = `SELECT ${byCols}${countCols ? ', ' + countCols : ''} FROM \`${model}\` WHERE ${w.sql} GROUP BY ${byCols}`
+      const rows = await dbAll<Record<string, unknown>>(sql, w.params)
       return rows.map(r => {
         const out: Record<string, unknown> = {}
         for (const b of args.by) {
@@ -558,46 +583,47 @@ function makeModelClient(model: string) {
         }
         if (args._count) {
           const cnt: Record<string, number> = {}
-          for (const c of Object.keys(args._count)) cnt[c] = (r[`_count_${c}`] as number) ?? 0
+          for (const c of Object.keys(args._count)) cnt[c] = Number(r[`_count_${c}`] ?? 0)
           out._count = cnt
         }
         return out
       })
     },
-    aggregate: (args: { where?: Record<string, unknown>; _sum?: Record<string, boolean>; _avg?: Record<string, boolean>; _min?: Record<string, boolean>; _max?: Record<string, boolean>; _count?: boolean | Record<string, boolean> }) => {
+    aggregate: async (args: { where?: Record<string, unknown>; _sum?: Record<string, boolean>; _avg?: Record<string, boolean>; _min?: Record<string, boolean>; _max?: Record<string, boolean>; _count?: boolean | Record<string, boolean> }) => {
       const w = compileWhere(model, args.where)
       const sel: string[] = []
-      const map: Record<string, string> = {}
-      if (args._sum) for (const f of Object.keys(args._sum)) { sel.push(`sum("${f}") AS "sum_${f}"`); map[f] = 'sum' }
-      if (args._avg) for (const f of Object.keys(args._avg)) { sel.push(`avg("${f}") AS "avg_${f}"`); map[f] = 'avg' }
-      if (args._min) for (const f of Object.keys(args._min)) { sel.push(`min("${f}") AS "min_${f}"`); map[f] = 'min' }
-      if (args._max) for (const f of Object.keys(args._max)) { sel.push(`max("${f}") AS "max_${f}"`); map[f] = 'max' }
-      if (args._count) sel.push(`count(*) AS "count_all"`)
-      const row = dbPrepare(`SELECT ${sel.join(', ')} FROM "${model}" WHERE ${w.sql}`).get(...w.params) as Record<string, unknown>
+      if (args._sum) for (const f of Object.keys(args._sum)) sel.push(`sum(\`${f}\`) AS \`sum_${f}\``)
+      if (args._avg) for (const f of Object.keys(args._avg)) sel.push(`avg(\`${f}\`) AS \`avg_${f}\``)
+      if (args._min) for (const f of Object.keys(args._min)) sel.push(`min(\`${f}\`) AS \`min_${f}\``)
+      if (args._max) for (const f of Object.keys(args._max)) sel.push(`max(\`${f}\`) AS \`max_${f}\``)
+      if (args._count) sel.push('count(*) AS `count_all`')
+      const row = await dbGet<Record<string, unknown>>(
+        `SELECT ${sel.join(', ')} FROM \`${model}\` WHERE ${w.sql}`, w.params
+      )
       const out: Record<string, unknown> = {}
       for (const prefix of ['sum', 'avg', 'min', 'max']) {
         const key = `_${prefix}` as '_sum' | '_avg' | '_min' | '_max'
         const wanted = args[key]
         if (wanted) {
           out[key] = {}
-          for (const f of Object.keys(wanted)) (out[key] as Record<string, unknown>)[f] = row[`${prefix}_${f}`] ?? null
+          for (const f of Object.keys(wanted)) (out[key] as Record<string, unknown>)[f] = row?.[`${prefix}_${f}`] ?? null
         }
       }
-      if (args._count) out._count = typeof args._count === 'object' ? { all: row.count_all } : row.count_all
+      if (args._count) out._count = typeof args._count === 'object' ? { all: Number(row?.count_all ?? 0) } : Number(row?.count_all ?? 0)
       return out
     },
   }
 }
 
 // ─── Validate relation metadata at load time ────────────────
-// All toOne relations declare an explicit relatedModel in sqlite.ts — verify.
+// All toOne relations declare an explicit relatedModel in mysql.ts — verify.
 for (const [modelName, mdef] of Object.entries(MODELS)) {
   for (const [relName, rel] of Object.entries(mdef.relations)) {
     if (rel.kind === 'toOne' && !rel.relatedModel) {
-      throw new Error(`SQLite schema: toOne relation ${modelName}.${relName} is missing relatedModel`)
+      throw new Error(`MySQL schema: toOne relation ${modelName}.${relName} is missing relatedModel`)
     }
     if (rel.kind === 'toMany' && !rel.relatedModel) {
-      throw new Error(`SQLite schema: toMany relation ${modelName}.${relName} is missing relatedModel`)
+      throw new Error(`MySQL schema: toMany relation ${modelName}.${relName} is missing relatedModel`)
     }
   }
 }
@@ -605,28 +631,35 @@ for (const [modelName, mdef] of Object.entries(MODELS)) {
 // ─── Serialization lock (prevents cross-request interleaving) ─
 
 let lock: Promise<unknown> = Promise.resolve()
-function serialize<T>(fn: () => T): Promise<T> {
+function serialize<T>(fn: () => T | Promise<T>): Promise<T> {
   const p = lock.then(fn, fn) as Promise<T>
   lock = p.then(() => undefined, () => undefined)
   return p
 }
 
-/** Synchronous transaction via raw BEGIN/COMMIT (avoids better-sqlite3 native
- *  Transaction objects, which register cleanup hooks like statements). */
-let txDepth = 0
-function runInTransaction<T>(fn: () => T): T {
-  if (txDepth > 0) return fn() // nested → already inside a transaction
-  dbPrepare('BEGIN IMMEDIATE').run()
-  txDepth++
+// ─── Transactions (dedicated connection per $transaction) ──
+
+/**
+ * Runs `fn` inside a transaction on a dedicated pool connection. The
+ * connection is bound via AsyncLocalStorage (txStorage) — every helper in
+ * ./mysql automatically executes on it inside `fn`. Nested calls join the
+ * parent transaction (matching the previous engine's behavior).
+ */
+async function inTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  const store = txStorage.getStore()
+  if (store) return fn() // nested → already inside a transaction
+  const pool = getPool()
+  const conn = await pool.getConnection()
+  await conn.beginTransaction()
   try {
-    const result = fn()
-    dbPrepare('COMMIT').run()
+    const result = await txStorage.run({ conn }, fn)
+    await conn.commit()
     return result
   } catch (err) {
-    try { dbPrepare('ROLLBACK').run() } catch { /* already rolled back */ }
+    try { await conn.rollback() } catch { /* already rolled back */ }
     throw err
   } finally {
-    txDepth--
+    conn.release()
   }
 }
 
@@ -642,7 +675,7 @@ function buildClient(direct: boolean): Record<string, unknown> {
       // wrap each method so it executes inside the global async lock
       const wrapped: Record<string, unknown> = {}
       for (const [method, fn] of Object.entries(raw)) {
-        wrapped[method] = (...args: unknown[]) => serialize(() => (fn as (...a: unknown[]) => unknown)(...args))
+        wrapped[method] = (...args: unknown[]) => serialize(() => (fn as (...a: unknown[]) => Promise<unknown>)(...args))
       }
       client[model.charAt(0).toLowerCase() + model.slice(1)] = wrapped
     }
@@ -653,7 +686,7 @@ function buildClient(direct: boolean): Record<string, unknown> {
 const directClient = buildClient(true)
 const lockedClient = buildClient(false)
 
-export type SqliteClient = typeof lockedClient & {
+export type MysqlClient = typeof lockedClient & {
   $transaction: <T>(fn: (tx: typeof directClient) => Promise<T>) => Promise<T>
   $disconnect: () => void
 }
@@ -661,19 +694,9 @@ export type SqliteClient = typeof lockedClient & {
 export const orm = {
   ...(lockedClient as Record<string, unknown>),
   $transaction: (<T>(fn: (tx: typeof directClient) => Promise<T>): Promise<T> => {
-    return serialize(async () => {
-      dbPrepare('BEGIN IMMEDIATE').run()
-      try {
-        const result = await fn(directClient as unknown as typeof directClient)
-        dbPrepare('COMMIT').run()
-        return result
-      } catch (err) {
-        try { dbPrepare('ROLLBACK').run() } catch { /* already rolled back */ }
-        throw err
-      }
-    })
-  }) as SqliteClient['$transaction'],
-  $disconnect: () => { /* connection is process-lifetime and shared via globalThis */ },
-} as unknown as SqliteClient
+    return serialize(() => inTransaction(() => fn(directClient as unknown as typeof directClient)))
+  }) as MysqlClient['$transaction'],
+  $disconnect: () => { /* pool is process-lifetime and shared via globalThis */ },
+} as unknown as MysqlClient
 
 export default orm
