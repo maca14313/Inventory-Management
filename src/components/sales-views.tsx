@@ -1,0 +1,1596 @@
+'use client'
+
+/**
+ * sales-views.tsx — the Sales (POS) / Customers / Reports section.
+ *
+ * Self-contained client component: it loads its own data via the API
+ * (products, warehouses, stock, users, customers, sales) using the shared
+ * auth headers, and implements:
+ *
+ *   SalesSection view="sales"     → POS (New Sale) + Sales History tabs
+ *   SalesSection view="customers" → Customer management (with debt aggregates)
+ *   SalesSection view="reports"   → Sales summary / profit / best sellers /
+ *                                   daily cash closing / payments / debts /
+ *                                   returns / by cashier / by customer /
+ *                                   slow movers & dead stock
+ *
+ * Business flow implemented end-to-end:
+ *   cart → discounts (line + sale) → tax → payments (multi-method) →
+ *   balance due (credit requires a customer) → complete sale → receipt →
+ *   add payment (debt collection) → returns (refund or debt reduction,
+ *   optional restock) → void (full stock reversal).
+ *   Purchase cost captured at stock-in flows through FIFO lots into each
+ *   SaleItem.unitCost, so profit figures are accurate.
+ */
+
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
+import { Badge } from '@/components/ui/badge'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Textarea } from '@/components/ui/textarea'
+import { Switch } from '@/components/ui/switch'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  ShoppingBag, Plus, Trash2, Search, Loader2, Printer, ChevronDown, Banknote, CreditCard,
+  Landmark, Smartphone, Coins, Undo2, Ban, Receipt, Percent, TrendingUp, TrendingDown,
+  Users as UsersIcon, Contact, AlertTriangle, CheckCircle2, Wallet, BarChart3, Package, PackageX,
+} from 'lucide-react'
+import {
+  BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid,
+  Tooltip as RTooltip, ResponsiveContainer, Legend, PieChart, Pie, Cell,
+} from 'recharts'
+import { toast } from '@/hooks/use-toast'
+import { useAuthStore } from '@/lib/auth-store'
+import { apiFetch } from '@/lib/api'
+import { hasPermission, type Permission } from '@/lib/rbac'
+import { FullModal, Pager, FilterPanel, FilterField, PaginatedCombobox } from '@/components/ims-shared'
+
+// ─── Constants & helpers ─────────────────────────────────────
+
+const BASE = process.env.NEXT_PUBLIC_BASE_PATH || ''
+
+const PAYMENT_METHODS: Array<{ value: string; label: string; icon: React.ComponentType<any> }> = [
+  { value: 'cash', label: 'Cash', icon: Banknote },
+  { value: 'card', label: 'Card', icon: CreditCard },
+  { value: 'bank_transfer', label: 'Bank Transfer', icon: Landmark },
+  { value: 'mobile_money', label: 'Mobile Money', icon: Smartphone },
+  { value: 'other', label: 'Other', icon: Coins },
+]
+const methodLabel = (m: string) => PAYMENT_METHODS.find(x => x.value === m)?.label || m
+
+const money = (n: number | undefined | null) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(n ?? 0))
+const num = (n: number | undefined | null) => new Intl.NumberFormat('en-US').format(Number(n ?? 0))
+
+const PIE_COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316']
+
+const saleStatusBadge = (status: string) => {
+  const cls: Record<string, string> = {
+    completed: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400',
+    partial: 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400',
+    unpaid: 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400',
+    voided: 'bg-slate-200 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400',
+  }
+  return <Badge className={`${cls[status] || 'bg-slate-100 text-slate-600'} border-0 text-[11px] font-semibold`}>{status}</Badge>
+}
+
+const PER_PAGE = 10
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
+
+// ─── Types (mirror the API responses) ────────────────────────
+
+interface WH { id: number; enterpriseId: number; branchId: number; name: string; code: string }
+interface Prod { id: number; enterpriseId: number; name: string; sku: string; categoryId: number | null; price: number; cost: number; unit: string; isActive: boolean }
+interface StockRow { productId: number; warehouseId: number; quantity: number }
+interface Usr { id: number; username: string; fullName: string; role: string }
+interface Cust {
+  id: number; enterpriseId: number; name: string; phone: string; email: string
+  address: string; notes: string; isActive: boolean
+  saleCount?: number; totalSpent?: number; debt?: number; lastSaleAt?: string | null
+}
+interface SaleItem {
+  id: number; saleId: number; productId: number; warehouseId: number; quantity: number
+  unit: string; unitPrice: number; unitCost: number; discount: number; lineTotal: number
+  notes: string; returnedQty?: number
+  product?: { id: number; name: string; sku: string; unit: string } | null
+}
+interface SalePay { id: number; saleId: number; method: string; amount: number; reference: string | null; receivedById: number | null; paidAt: string; receivedBy?: { fullName: string } | null }
+interface SaleRet {
+  id: number; saleId: number; saleItemId: number; quantity: number; unitPrice: number
+  refundAmount: number; restock: boolean; reason: string; refundMethod: string
+  appliedToBalance: number; notes: string; returnedAt: string
+}
+interface Sale {
+  id: number; enterpriseId: number; warehouseId: number; saleCode: string
+  cashierId: number | null; customerId: number | null; customerName: string
+  subtotal: number; discountAmount: number; taxRate: number; taxAmount: number; total: number
+  amountPaid: number; balanceDue: number; refundedAmount: number
+  status: string; notes: string; voidedAt: string | null; createdAt: string
+  warehouse?: { id: number; name: string } | null
+  cashier?: { id: number; fullName: string; username: string } | null
+  customer?: { id: number; name: string; phone: string } | null
+  items?: SaleItem[]; payments?: SalePay[]; returns?: SaleRet[]
+}
+
+// ─── Receipt printing (opens a printable window, mirrors the stock-out print) ──
+
+function printReceipt(sale: Sale) {
+  const w = window.open('', '_blank', 'width=420,height=640')
+  if (!w) { toast({ title: 'Popup blocked — allow popups to print', variant: 'destructive' }); return }
+  const rows = (sale.items || []).map(it => `
+    <tr><td>${it.product?.name || 'Item #' + it.productId}</td>
+    <td style="text-align:center">${it.quantity}</td>
+    <td style="text-align:right">${money(it.unitPrice)}</td>
+    <td style="text-align:right">${money(it.lineTotal)}</td></tr>`).join('')
+  const pays = (sale.payments || []).map(p => `
+    <tr><td>${methodLabel(p.method)}</td><td style="text-align:right">${money(p.amount)}</td></tr>`).join('')
+  const rets = (sale.returns || []).map(r => `
+    <tr><td>Return: ${r.quantity} × item #${r.saleItemId} (${r.reason})</td><td style="text-align:right">-${money(r.refundAmount)}</td></tr>`).join('')
+  w.document.write(`<!doctype html><html><head><title>${sale.saleCode}</title><style>
+    body{font-family:ui-monospace,monospace;font-size:12px;padding:14px;color:#111}
+    h1{font-size:15px;margin:0 0 2px} .muted{color:#555;font-size:11px}
+    table{width:100%;border-collapse:collapse;margin:8px 0}
+    th,td{padding:3px 4px;vertical-align:top} th{border-bottom:1px solid #999;text-align:left;font-size:11px}
+    .tot td{border-top:1px solid #111;padding-top:5px;font-weight:bold}
+  </style></head><body>
+    <h1>Inventory Management</h1>
+    <div class="muted">Sale ${sale.saleCode} · ${new Date(sale.createdAt).toLocaleString()}</div>
+    <div class="muted">Cashier: ${sale.cashier?.fullName || '—'} · Customer: ${sale.customerName}</div>
+    <div class="muted">Warehouse: ${sale.warehouse?.name || '—'} · Status: ${sale.status}</div>
+    <table><thead><tr><th>Item</th><th style="text-align:center">Qty</th><th style="text-align:right">Price</th><th style="text-align:right">Total</th></tr></thead><tbody>${rows}</tbody></table>
+    <table>
+      <tr><td class="muted">Subtotal</td><td style="text-align:right">${money(sale.subtotal)}</td></tr>
+      <tr><td class="muted">Discount</td><td style="text-align:right">-${money(sale.discountAmount)}</td></tr>
+      <tr><td class="muted">Tax (${sale.taxRate}%)</td><td style="text-align:right">${money(sale.taxAmount)}</td></tr>
+      <tr class="tot"><td>TOTAL</td><td style="text-align:right">${money(sale.total)}</td></tr>
+      ${pays}
+      <tr><td class="muted">Paid</td><td style="text-align:right">${money(sale.amountPaid)}</td></tr>
+      <tr><td class="muted">Balance due</td><td style="text-align:right">${money(sale.balanceDue)}</td></tr>
+      ${rets}
+      ${sale.refundedAmount > 0 ? `<tr><td class="muted">Refunded</td><td style="text-align:right">-${money(sale.refundedAmount)}</td></tr>` : ''}
+    </table>
+    <div class="muted" style="margin-top:10px;text-align:center">Thank you for your business!</div>
+  </body></html>`)
+  w.document.close()
+  w.focus()
+  setTimeout(() => w.print(), 250)
+}
+
+// ─── Shared data loader ──────────────────────────────────────
+
+function useSalesData() {
+  const auth = useAuthStore()
+  const [warehouses, setWarehouses] = useState<WH[]>([])
+  const [products, setProducts] = useState<Prod[]>([])
+  const [stock, setStock] = useState<StockRow[]>([])
+  const [users, setUsers] = useState<Usr[]>([])
+  const [customers, setCustomers] = useState<Cust[]>([])
+  const [sales, setSales] = useState<Sale[]>([])
+  const [loading, setLoading] = useState(true)
+
+  const stockOf = useCallback((productId: number, warehouseId: number) =>
+    stock.find(s => s.productId === productId && s.warehouseId === warehouseId)?.quantity ?? 0, [stock])
+
+  const load = useCallback(async (opts?: { salesOnly?: boolean; baseOnly?: boolean }) => {
+    const h = { 'Content-Type': 'application/json', ...useAuthStore.getState().getAuthHeaders() }
+    const fArr = (url: string) => fetch(`${BASE}/api${url}`, { headers: h })
+      .then(async r => { if (!r.ok) return [] as any[]; return r.json() })
+      .catch(() => [] as any[])
+    const get = async (url: string) => { try { return await apiFetch<any[]>(url) } catch { return [] as any[] } }
+    if (opts?.salesOnly) {
+      const [s] = await Promise.all([fArr('/sales')])
+      setSales(Array.isArray(s) ? s : [])
+      return
+    }
+    if (!opts?.baseOnly) {
+      const [s] = await Promise.all([fArr('/sales')])
+      setSales(Array.isArray(s) ? s : [])
+    }
+    const [w, p, st, u, c] = await Promise.all([
+      get('/warehouses'), get('/products'), get('/stock'), get('/users'), get('/customers'),
+    ])
+    setWarehouses(Array.isArray(w) ? w : [])
+    setProducts(Array.isArray(p) ? p : [])
+    setStock(Array.isArray(st) ? st : [])
+    setUsers(Array.isArray(u) ? u : [])
+    setCustomers(Array.isArray(c) ? c : [])
+    setLoading(false)
+  }, [])
+
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  useEffect(() => { load() }, [auth.isLoggedIn, auth.userId])
+
+  return { auth, warehouses, products, stock, users, customers, sales, loading, load, stockOf, setSales }
+}
+
+// ─── Sale detail modal (receipt + items + payments + returns + actions) ─────
+
+function SaleDetailModal({
+  sale, open, onOpenChange, onPayment, onReturn, onVoid, canEdit, canDelete, refresh,
+}: {
+  sale: Sale | null
+  open: boolean
+  onOpenChange: (o: boolean) => void
+  onPayment: (s: Sale) => void
+  onReturn: (s: Sale) => void
+  onVoid: (s: Sale) => void
+  canEdit: boolean
+  canDelete: boolean
+  refresh: () => void
+}) {
+  if (!sale) return null
+  const s = sale
+  const total = s.subtotal - s.discountAmount + s.taxAmount
+  return (
+    <FullModal
+      open={open}
+      onOpenChange={onOpenChange}
+      title={<span className="flex items-center gap-2"><Receipt className="w-5 h-5 text-emerald-600" />{s.saleCode} — {money(s.total)}</span>}
+      description={`${new Date(s.createdAt).toLocaleString()} · ${s.warehouse?.name || ''} · Cashier: ${s.cashier?.fullName || '—'} · Customer: ${s.customerName}`}
+      toolbar={
+        <div className="flex flex-wrap items-center gap-2">
+          {saleStatusBadge(s.status)}
+          <Button size="sm" variant="outline" onClick={() => printReceipt(s)}><Printer className="w-3.5 h-3.5 mr-1" />Print Receipt</Button>
+          {canEdit && s.balanceDue > 0.005 && s.status !== 'voided' && (
+            <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => onPayment(s)}><Wallet className="w-3.5 h-3.5 mr-1" />Add Payment</Button>
+          )}
+          {canEdit && s.status !== 'voided' && (
+            <Button size="sm" variant="outline" onClick={() => onReturn(s)}><Undo2 className="w-3.5 h-3.5 mr-1" />Return Items</Button>
+          )}
+          {canDelete && s.status !== 'voided' && !(s.returns || []).length && (
+            <Button size="sm" variant="destructive" onClick={() => onVoid(s)}><Ban className="w-3.5 h-3.5 mr-1" />Void Sale</Button>
+          )}
+          <Button size="sm" variant="ghost" onClick={() => refresh()} className="ml-auto"><ChevronDown className="w-3.5 h-3.5 mr-1 rotate-180" />Refresh</Button>
+        </div>
+      }
+    >
+      <div className="grid lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 space-y-4">
+          <Card>
+            <CardHeader className="pb-2"><CardTitle className="text-sm">Items</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Product</TableHead><TableHead className="text-center">Qty</TableHead>
+                  <TableHead className="text-right">Price</TableHead><TableHead className="text-right">Disc</TableHead>
+                  <TableHead className="text-right">Line Total</TableHead><TableHead className="text-center">Returned</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {(s.items || []).map(it => (
+                    <TableRow key={it.id}>
+                      <TableCell><div className="font-medium text-xs">{it.product?.name || `Product #${it.productId}`}</div><div className="text-[10px] text-muted-foreground">{it.product?.sku}</div></TableCell>
+                      <TableCell className="text-center">{it.quantity} {it.unit}</TableCell>
+                      <TableCell className="text-right">{money(it.unitPrice)}</TableCell>
+                      <TableCell className="text-right">{it.discount ? money(it.discount) : '—'}</TableCell>
+                      <TableCell className="text-right font-medium">{money(it.lineTotal)}</TableCell>
+                      <TableCell className="text-center">{it.returnedQty ? <Badge className="bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400 border-0 text-[10px]">{it.returnedQty}</Badge> : '—'}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+          <div className="grid sm:grid-cols-2 gap-4">
+            <Card>
+              <CardHeader className="pb-2"><CardTitle className="text-sm">Payments</CardTitle></CardHeader>
+              <CardContent className="space-y-1.5">
+                {(s.payments || []).map(p => {
+                  const PmIcon = PAYMENT_METHODS.find(m => m.value === p.method)?.icon
+                  return (
+                    <div key={p.id} className="flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5">{PmIcon ? <PmIcon className="w-3.5 h-3.5 text-emerald-600" /> : null}{methodLabel(p.method)}{p.reference ? <span className="text-muted-foreground">({p.reference})</span> : null}</span>
+                      <span className="font-medium">{money(p.amount)}</span>
+                    </div>
+                  )
+                })}
+                {!(s.payments || []).length && <div className="text-xs text-muted-foreground">No payments recorded.</div>}
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader className="pb-2"><CardTitle className="text-sm">Returns</CardTitle></CardHeader>
+              <CardContent className="space-y-1.5">
+                {(s.returns || []).map(r => (
+                  <div key={r.id} className="flex items-center justify-between text-xs">
+                    <span>{r.quantity} × item #{r.saleItemId} · {methodLabel(r.refundMethod)}{r.restock ? ' · restocked' : ''}{r.appliedToBalance > 0 ? ` · ${money(r.appliedToBalance)} to debt` : ''}</span>
+                    <span className="font-medium text-red-600">-{money(r.refundAmount)}</span>
+                  </div>
+                ))}
+                {!(s.returns || []).length && <div className="text-xs text-muted-foreground">No returns.</div>}
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+        <Card className="h-fit">
+          <CardHeader className="pb-2"><CardTitle className="text-sm">Totals</CardTitle></CardHeader>
+          <CardContent className="space-y-1.5 text-xs">
+            <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(s.subtotal)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(s.discountAmount)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Tax ({s.taxRate}%)</span><span>{money(s.taxAmount)}</span></div>
+            <div className="flex justify-between border-t pt-1.5 font-semibold text-sm"><span>Total</span><span>{money(s.total)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span className="text-emerald-600">{money(s.amountPaid)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Balance due</span><span className={s.balanceDue > 0 ? 'font-semibold text-amber-600' : ''}>{money(s.balanceDue)}</span></div>
+            {s.refundedAmount > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Refunded</span><span className="text-red-600">-{money(s.refundedAmount)}</span></div>}
+            {s.notes && <div className="pt-2 text-muted-foreground border-t">Notes: {s.notes}</div>}
+            <div className="pt-2 text-[10px] text-muted-foreground">Unit costs captured from FIFO lots at sale time keep the profit report accurate.</div>
+          </CardContent>
+        </Card>
+      </div>
+    </FullModal>
+  )
+}
+
+// ─── POS (New Sale) ──────────────────────────────────────────
+
+function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, warehouses, products, customers, load, stockOf } = d
+  const canCreate = hasPermission(auth.role as any, 'sales:create' as Permission)
+
+  const [whId, setWhId] = useState<string>('')
+  const [search, setSearch] = useState('')
+  const [catId, setCatId] = useState<string>('')
+  const [prodPage, setProdPage] = useState(1)
+  const [cart, setCart] = useState<Array<{ productId: number; name: string; unit: string; quantity: number; unitPrice: number; discount: number }>>([])
+  const [customerId, setCustomerId] = useState<string>('')
+  const [walkInName, setWalkInName] = useState('')
+  const [saleDiscount, setSaleDiscount] = useState('0')
+  const [taxRate, setTaxRate] = useState('0')
+  const [notes, setNotes] = useState('')
+  const [payments, setPayments] = useState<Array<{ method: string; amount: string; reference: string }>>([])
+  const [submitting, setSubmitting] = useState(false)
+  const [completed, setCompleted] = useState<Sale | null>(null)
+
+  // Default warehouse: the user's own warehouse, else the first one — derived, no effect.
+  const effWhId = whId || (warehouses.length
+    ? String((auth.warehouseId && warehouses.find(w => w.id === auth.warehouseId) || warehouses[0]).id)
+    : '')
+  const wid = parseInt(effWhId, 10) || 0
+  const inThisWh = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return products.filter(p => {
+      if (!p.isActive) return false
+      if (catId && String(p.categoryId || '') !== catId) return false
+      if (q && !p.name.toLowerCase().includes(q) && !p.sku.toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [products, search, catId])
+  const prodTotalPages = Math.max(1, Math.ceil(inThisWh.length / 12))
+  const safeProdPage = Math.min(prodPage, prodTotalPages)
+  const pagedProducts = inThisWh.slice((safeProdPage - 1) * 12, safeProdPage * 12)
+
+  const cartAvail = (productId: number) => stockOf(productId, wid)
+  const cartInCart = (productId: number) => cart.find(c => c.productId === productId)?.quantity ?? 0
+
+  const addToCart = (p: Prod) => {
+    const avail = cartAvail(p.id)
+    const already = cartInCart(p.id)
+    if (avail <= already) { toast({ title: `Only ${avail} in stock at this warehouse`, variant: 'destructive' }); return }
+    setCart(c => {
+      const ex = c.find(x => x.productId === p.id)
+      if (ex) return c.map(x => x.productId === p.id ? { ...x, quantity: x.quantity + 1 } : x)
+      return [...c, { productId: p.id, name: p.name, unit: p.unit, quantity: 1, unitPrice: round2(p.price), discount: 0 }]
+    })
+  }
+  const setQty = (productId: number, qty: number) => {
+    const avail = cartAvail(productId)
+    const q = Math.max(1, Math.min(Math.floor(qty) || 1, avail))
+    setCart(c => c.map(x => x.productId === productId ? { ...x, quantity: q } : x))
+  }
+  const setPrice = (productId: number, price: number) => setCart(c => c.map(x => x.productId === productId ? { ...x, unitPrice: Math.max(0, round2(price)) } : x))
+  const setLineDiscount = (productId: number, disc: number) => setCart(c => c.map(x => {
+    if (x.productId !== productId) return x
+    const max = round2(x.unitPrice * x.quantity)
+    return { ...x, discount: Math.max(0, Math.min(round2(disc), max)) }
+  }))
+  const removeFromCart = (productId: number) => setCart(c => c.filter(x => x.productId !== productId))
+  const clearCart = () => { setCart([]); setPayments([]); setSaleDiscount('0'); setTaxRate('0'); setNotes(''); setCustomerId(''); setWalkInName('') }
+
+  const subtotal = round2(cart.reduce((s, c) => s + c.unitPrice * c.quantity - c.discount, 0))
+  const disc = Math.max(0, Math.min(round2(Number(saleDiscount) || 0), subtotal))
+  const tax = round2((subtotal - disc) * (Math.max(0, Number(taxRate) || 0)) / 100)
+  const total = round2(subtotal - disc + tax)
+  const paid = round2(payments.reduce((s, p) => s + (Number(p.amount) || 0), 0))
+  const change = round2(Math.max(0, paid - total))
+  const balance = round2(Math.max(0, total - paid))
+  const cust = customers.find(c => String(c.id) === customerId)
+
+  const addPaymentRow = (method: string) => setPayments(p => [...p, { method, amount: '', reference: '' }])
+
+  const completeSale = async () => {
+    if (!wid) { toast({ title: 'Select a warehouse first', variant: 'destructive' }); return }
+    if (!cart.length) { toast({ title: 'Cart is empty', variant: 'destructive' }); return }
+    const body = {
+      warehouseId: wid,
+      items: cart.map(c => ({ productId: c.productId, quantity: c.quantity, unitPrice: c.unitPrice, discount: c.discount })),
+      customerId: customerId ? parseInt(customerId, 10) : null,
+      customerName: cust ? undefined : (walkInName || undefined),
+      discountAmount: disc,
+      taxRate: Math.max(0, Number(taxRate) || 0),
+      payments: payments
+        .map(p => ({ method: p.method, amount: round2(Number(p.amount) || 0), reference: p.reference || null }))
+        .filter(p => p.amount > 0),
+      notes,
+    }
+    setSubmitting(true)
+    try {
+      const sale = await apiFetch<Sale>('/sales', { method: 'POST', body: JSON.stringify(body) })
+      setCompleted(sale)
+      clearCart()
+      load({ salesOnly: true })
+      toast({ title: `Sale ${sale.saleCode} completed`, description: `Total ${money(sale.total)} · balance ${money(sale.balanceDue)}` })
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+    setSubmitting(false)
+  }
+
+  return (
+    <div className="grid xl:grid-cols-3 gap-4">
+      {/* ── Left: product picker ── */}
+      <div className="xl:col-span-2 space-y-3">
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="w-48"><Label className="text-[10px] text-muted-foreground">Warehouse</Label>
+            <PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))} value={effWhId} onChange={v => { setWhId(v); setCart([]) }} placeholder="Select warehouse" contentClassName="w-56" />
+          </div>
+          <div className="flex-1 min-w-[180px]"><Label className="text-[10px] text-muted-foreground">Search products</Label>
+            <div className="relative"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={search} onChange={e => { setSearch(e.target.value); setProdPage(1) }} placeholder="Name or SKU…" className="pl-7 h-8 text-xs" /></div>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+          {pagedProducts.map(p => {
+            const avail = cartAvail(p.id)
+            const inCart = cartInCart(p.id)
+            const out = avail <= inCart
+            return (
+              <button key={p.id} onClick={() => addToCart(p)} disabled={out}
+                className={`text-left p-2.5 rounded-lg border transition-all ${out ? 'opacity-50 cursor-not-allowed bg-muted/40' : 'hover:border-emerald-400 hover:shadow-sm bg-card'}`}>
+                <div className="text-[11px] font-semibold leading-tight line-clamp-2 h-8">{p.name}</div>
+                <div className="text-[9px] text-muted-foreground font-mono mt-0.5">{p.sku}</div>
+                <div className="flex items-center justify-between mt-1.5">
+                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">{money(p.price)}</span>
+                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full ${avail <= 0 ? 'bg-red-100 text-red-600' : 'bg-muted text-muted-foreground'}`}>{avail - inCart > 0 ? `${avail - inCart} left` : 'none'}</span>
+                </div>
+                {inCart > 0 && <Badge className="mt-1 bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">{inCart} in cart</Badge>}
+              </button>
+            )
+          })}
+          {!pagedProducts.length && <div className="col-span-full text-center text-xs text-muted-foreground py-8">No products match.</div>}
+        </div>
+        <Pager page={safeProdPage} totalPages={prodTotalPages} onPageChange={setProdPage} total={inThisWh.length} />
+      </div>
+
+      {/* ── Right: cart + checkout ── */}
+      <Card className="h-fit xl:sticky xl:top-2">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-2"><ShoppingBag className="w-4 h-4 text-emerald-600" />Cart ({cart.length})</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="space-y-2 max-h-64 overflow-y-auto ims-scroll pr-1">
+            {cart.map(c => (
+              <div key={c.productId} className="border rounded-md p-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[11px] font-semibold truncate">{c.name}</span>
+                  <button onClick={() => removeFromCart(c.productId)} className="text-red-500 hover:text-red-600 shrink-0"><Trash2 className="w-3.5 h-3.5" /></button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <div><Label className="text-[9px] text-muted-foreground">Qty (max {cartAvail(c.productId)})</Label>
+                    <Input type="number" value={c.quantity} min={1} max={cartAvail(c.productId)} onChange={e => setQty(c.productId, parseInt(e.target.value, 10))} className="h-7 text-xs px-1.5" /></div>
+                  <div><Label className="text-[9px] text-muted-foreground">Price</Label>
+                    <Input type="number" step="0.01" value={c.unitPrice} onChange={e => setPrice(c.productId, Number(e.target.value))} className="h-7 text-xs px-1.5" /></div>
+                  <div><Label className="text-[9px] text-muted-foreground">Line disc</Label>
+                    <Input type="number" step="0.01" value={c.discount} onChange={e => setLineDiscount(c.productId, Number(e.target.value))} className="h-7 text-xs px-1.5" /></div>
+                </div>
+                <div className="text-right text-[11px] font-semibold">{money(c.unitPrice * c.quantity - c.discount)}</div>
+              </div>
+            ))}
+            {!cart.length && <div className="text-center text-xs text-muted-foreground py-6 border border-dashed rounded-md">Click products to add them.</div>}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">Customer</Label>
+              <PaginatedCombobox items={customers.filter(c => c.isActive).map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone }))} value={customerId} onChange={setCustomerId} allLabel="Walk-in" placeholder="Walk-in" contentClassName="w-52" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Walk-in name (optional)</Label>
+              <Input value={walkInName} onChange={e => setWalkInName(e.target.value)} placeholder="e.g. Jane" className="h-8 text-xs" disabled={!!customerId} /></div>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div><Label className="text-[10px] text-muted-foreground flex items-center gap-1"><Percent className="w-3 h-3" />Sale discount</Label>
+              <Input type="number" step="0.01" value={saleDiscount} onChange={e => setSaleDiscount(e.target.value)} className="h-8 text-xs" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Tax rate %</Label>
+              <Input type="number" step="0.01" value={taxRate} onChange={e => setTaxRate(e.target.value)} className="h-8 text-xs" /></div>
+          </div>
+
+          {/* Payments */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <Label className="text-[10px] text-muted-foreground">Payments</Label>
+              <div className="flex gap-1">
+                {PAYMENT_METHODS.slice(0, 4).map(m => (
+                  <button key={m.value} onClick={() => addPaymentRow(m.value)} title={`Add ${m.label}`}
+                    className="px-1.5 py-1 rounded-md border text-[10px] hover:border-emerald-400 hover:text-emerald-600 flex items-center gap-1"><m.icon className="w-3 h-3" /></button>
+                ))}
+              </div>
+            </div>
+            {payments.map((p, i) => (
+              <div key={i} className="flex items-center gap-1.5">
+                <Select value={p.method} onValueChange={v => setPayments(ps => ps.map((x, j) => j === i ? { ...x, method: v } : x))}>
+                  <SelectTrigger className="h-7 text-[11px] flex-1"><SelectValue /></SelectTrigger>
+                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
+                </Select>
+                <Input type="number" step="0.01" placeholder="0.00" value={p.amount}
+                  onChange={e => setPayments(ps => ps.map((x, j) => j === i ? { ...x, amount: e.target.value } : x))} className="h-7 text-xs w-20" />
+                <button onClick={() => setPayments(ps => ps.filter((_, j) => j !== i))} className="text-red-500 hover:text-red-600"><Trash2 className="w-3 h-3" /></button>
+              </div>
+            ))}
+            {total > 0 && !payments.length && (
+              <Button size="sm" variant="outline" className="w-full h-7 text-[11px]" onClick={() => addPaymentRow('cash')}>+ Add payment row</Button>
+            )}
+            <div className="flex flex-wrap gap-1">
+              <button onClick={() => setPayments([{ method: 'cash', amount: String(total), reference: '' }])} disabled={total <= 0}
+                className="px-2 py-1 rounded-md bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full cash</button>
+              <button onClick={() => setPayments([{ method: 'card', amount: String(total), reference: '' }])} disabled={total <= 0}
+                className="px-2 py-1 rounded-md bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full card</button>
+              {cust && balance > 0.005 && payments.length > 0 && (
+                <span className="px-2 py-1 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400 text-[10px] font-medium">Credit {money(balance)} → {cust.name}</span>
+              )}
+            </div>
+          </div>
+
+          <Textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="Notes (optional)" className="text-xs min-h-8" rows={2} />
+
+          {/* Totals */}
+          <div className="border rounded-md p-2.5 space-y-1 text-xs bg-muted/30">
+            <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(subtotal)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(disc)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Tax</span><span>{money(tax)}</span></div>
+            <div className="flex justify-between text-sm font-bold border-t pt-1"><span>Total</span><span className="text-emerald-700 dark:text-emerald-400">{money(total)}</span></div>
+            <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span>{money(paid)}</span></div>
+            {change > 0 && <div className="flex justify-between text-emerald-600 font-semibold"><span>Change due</span><span>{money(change)}</span></div>}
+            {balance > 0.005 && <div className="flex justify-between text-amber-600 font-semibold"><span>Balance (credit)</span><span>{money(balance)}</span></div>}
+            {balance > 0.005 && !cust && <div className="text-[10px] text-red-500 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />Select a customer for credit sales</div>}
+          </div>
+
+          <div className="flex gap-2">
+            <Button onClick={completeSale} disabled={!canCreate || submitting || !cart.length || (balance > 0.005 && !cust) || change > 0}
+              className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white h-9">
+              {submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <CheckCircle2 className="w-4 h-4 mr-2" />}
+              Complete Sale
+            </Button>
+            <Button variant="outline" onClick={clearCart} disabled={!cart.length && !payments.length} className="h-9">Clear</Button>
+          </div>
+          {change > 0 && <div className="text-[10px] text-muted-foreground text-center">Change is given in cash — reduce the cash payment to {money(total - (payments.filter(p => p.method !== 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0)) > 0 ? money(total) : money(total))} or less.</div>}
+          {!canCreate && <div className="text-[10px] text-red-500 text-center">You do not have the sales:create permission.</div>}
+        </CardContent>
+      </Card>
+
+      {/* Receipt modal after completing a sale */}
+      <SaleDetailModal sale={completed} open={!!completed} onOpenChange={o => { if (!o) setCompleted(null) }} onPayment={() => {}} onReturn={() => {}} onVoid={() => {}} canEdit={false} canDelete={false} refresh={() => { if (completed) apiFetch<Sale>(`/sales/${completed.id}`).then(setCompleted).catch(() => {}) }} />
+    </div>
+  )
+}
+
+// ─── Sales history ───────────────────────────────────────────
+
+function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, warehouses, users, customers, sales, load } = d
+  const canEdit = hasPermission(auth.role as any, 'sales:edit' as Permission)
+  const canDelete = hasPermission(auth.role as any, 'sales:delete' as Permission)
+
+  const [search, setSearch] = useState('')
+  const [status, setStatus] = useState('')
+  const [whF, setWhF] = useState('')
+  const [cashierF, setCashierF] = useState('')
+  const [custF, setCustF] = useState('')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [page, setPage] = useState(1)
+
+  const [detail, setDetail] = useState<Sale | null>(null)
+  const [payDlg, setPayDlg] = useState<{ sale: Sale | null; method: string; amount: string; reference: string; submitting: boolean }>({ sale: null, method: 'cash', amount: '', reference: '', submitting: false })
+  const [retDlg, setRetDlg] = useState<{ sale: Sale | null; lines: Record<number, { qty: string; restock: boolean }>; refundMethod: string; reason: string; submitting: boolean }>({ sale: null, lines: {}, refundMethod: 'cash', reason: 'customer_return', submitting: false })
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return sales.filter(s => {
+      if (q && !s.saleCode.toLowerCase().includes(q) && !s.customerName.toLowerCase().includes(q)) return false
+      if (status && s.status !== status) return false
+      if (whF && String(s.warehouseId) !== whF) return false
+      if (cashierF && String(s.cashierId || '') !== cashierF) return false
+      if (custF && String(s.customerId || '') !== custF) return false
+      if (from && new Date(s.createdAt).getTime() < new Date(from + 'T00:00:00').getTime()) return false
+      if (to && new Date(s.createdAt).getTime() > new Date(to + 'T23:59:59').getTime()) return false
+      return true
+    })
+  }, [sales, search, status, whF, cashierF, custF, from, to])
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PER_PAGE))
+  const safePage = Math.min(page, totalPages)
+  const paged = filtered.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE)
+  const activeFilters = [search, status, whF, cashierF, custF, from, to].filter(Boolean).length
+
+  const openDetail = (s: Sale) => setDetail(s)
+  const openPay = (s: Sale) => setPayDlg({ sale: s, method: 'cash', amount: String(round2(s.balanceDue)), reference: '', submitting: false })
+  const openReturn = (s: Sale) => setRetDlg({ sale: s, lines: {}, refundMethod: 'cash', reason: 'customer_return', submitting: false })
+
+  const submitPayment = async () => {
+    const s = payDlg.sale
+    if (!s) return
+    setPayDlg(p => ({ ...p, submitting: true }))
+    try {
+      await apiFetch(`/sales/${s.id}/payments`, { method: 'POST', body: JSON.stringify({ method: payDlg.method, amount: round2(Number(payDlg.amount) || 0), reference: payDlg.reference || null }) })
+      toast({ title: 'Payment recorded' })
+      setPayDlg(p => ({ ...p, sale: null }))
+      await load({ salesOnly: true })
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+    setPayDlg(p => ({ ...p, submitting: false }))
+  }
+
+  const submitReturn = async () => {
+    const s = retDlg.sale
+    if (!s) return
+    const items = Object.entries(retDlg.lines)
+      .map(([itemId, v]) => ({ saleItemId: parseInt(itemId, 10), quantity: parseInt(v.qty, 10) || 0, restock: v.restock }))
+      .filter(l => l.quantity > 0)
+    if (!items.length) { toast({ title: 'Set a return quantity for at least one item', variant: 'destructive' }); return }
+    setRetDlg(r => ({ ...r, submitting: true }))
+    try {
+      await apiFetch(`/sales/${s.id}/return`, { method: 'POST', body: JSON.stringify({ items, refundMethod: retDlg.refundMethod, reason: retDlg.reason }) })
+      toast({ title: 'Return recorded' })
+      setRetDlg(r => ({ ...r, sale: null }))
+      await load({ salesOnly: true })
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+    setRetDlg(r => ({ ...r, submitting: false }))
+  }
+
+  const voidSale = async (s: Sale) => {
+    if (!confirm(`Void sale ${s.saleCode}? All items are restocked. This cannot be undone.`)) return
+    try {
+      await apiFetch(`/sales/${s.id}`, { method: 'DELETE' })
+      toast({ title: `Sale ${s.saleCode} voided — stock restored` })
+      setDetail(null)
+      await load({ salesOnly: true })
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+  }
+
+  const refreshDetail = (id: number) => { apiFetch<Sale>(`/sales/${id}`).then(setDetail).catch(() => {}) }
+
+  return (
+    <div className="space-y-3">
+      <FilterPanel
+        activeCount={activeFilters}
+        onClear={() => { setSearch(''); setStatus(''); setWhF(''); setCashierF(''); setCustF(''); setFrom(''); setTo(''); setPage(1) }}
+        resultLabel={`${filtered.length} sale(s)`}
+      >
+        <FilterField label="Search" width="w-40"><div className="relative"><Search className="w-3 h-3 text-muted-foreground absolute left-1.5 top-1/2 -translate-y-1/2" /><Input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }} placeholder="Sale code / customer" className="h-7 text-xs pl-6 w-40" /></div></FilterField>
+        <FilterField label="Status" width="w-28"><Select value={status} onValueChange={v => { setStatus(v === '_all' ? '' : v); setPage(1) }}><SelectTrigger className="h-7 text-xs w-28"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="_all" className="text-xs">All statuses</SelectItem><SelectItem value="completed" className="text-xs">Completed</SelectItem><SelectItem value="partial" className="text-xs">Partial</SelectItem><SelectItem value="unpaid" className="text-xs">Unpaid</SelectItem><SelectItem value="voided" className="text-xs">Voided</SelectItem></SelectContent></Select></FilterField>
+        <FilterField label="Warehouse" width="w-44"><PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name }))} value={whF} onChange={v => { setWhF(v === '_all' ? '' : v); setPage(1) }} allLabel="All warehouses" compact /></FilterField>
+        <FilterField label="Cashier" width="w-44"><PaginatedCombobox items={users.map(u => ({ value: String(u.id), label: u.fullName, sublabel: u.username }))} value={cashierF} onChange={v => { setCashierF(v === '_all' ? '' : v); setPage(1) }} allLabel="All cashiers" compact /></FilterField>
+        <FilterField label="Customer" width="w-44"><PaginatedCombobox items={customers.map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone }))} value={custF} onChange={v => { setCustF(v === '_all' ? '' : v); setPage(1) }} allLabel="All customers" compact /></FilterField>
+        <FilterField label="From" width="w-36"><Input type="date" value={from} onChange={e => { setFrom(e.target.value); setPage(1) }} className="h-7 text-xs w-36" /></FilterField>
+        <FilterField label="To" width="w-36"><Input type="date" value={to} onChange={e => { setTo(e.target.value); setPage(1) }} className="h-7 text-xs w-36" /></FilterField>
+      </FilterPanel>
+
+      <div className="hidden sm:block">
+        <Table>
+          <TableHeader><TableRow>
+            <TableHead>Sale</TableHead><TableHead>Date</TableHead><TableHead>Warehouse</TableHead>
+            <TableHead>Customer</TableHead><TableHead>Cashier</TableHead><TableHead className="text-center">Items</TableHead>
+            <TableHead className="text-right">Total</TableHead><TableHead className="text-right">Paid</TableHead>
+            <TableHead className="text-right">Balance</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead>
+          </TableRow></TableHeader>
+          <TableBody>
+            {paged.map(s => (
+              <TableRow key={s.id} className="cursor-pointer hover:bg-muted/50" onClick={() => openDetail(s)}>
+                <TableCell className="font-mono text-xs font-medium">{s.saleCode}</TableCell>
+                <TableCell className="text-xs text-muted-foreground">{new Date(s.createdAt).toLocaleDateString()}</TableCell>
+                <TableCell className="text-xs">{s.warehouse?.name || '—'}</TableCell>
+                <TableCell className="text-xs">{s.customerName}</TableCell>
+                <TableCell className="text-xs">{s.cashier?.fullName || '—'}</TableCell>
+                <TableCell className="text-center text-xs">{(s.items || []).length}</TableCell>
+                <TableCell className="text-right font-semibold">{money(s.total)}</TableCell>
+                <TableCell className="text-right text-emerald-600 text-xs">{money(s.amountPaid)}</TableCell>
+                <TableCell className={`text-right text-xs ${s.balanceDue > 0 ? 'text-amber-600 font-medium' : 'text-muted-foreground'}`}>{money(s.balanceDue)}</TableCell>
+                <TableCell>{saleStatusBadge(s.status)}</TableCell>
+                <TableCell className="text-right" onClick={e => e.stopPropagation()}>
+                  <div className="flex items-center justify-end gap-1">
+                    {canEdit && s.balanceDue > 0.005 && s.status !== 'voided' && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => openPay(s)}><Wallet className="w-3 h-3" /></Button>}
+                    {canEdit && s.status !== 'voided' && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => openReturn(s)}><Undo2 className="w-3 h-3" /></Button>}
+                    {canDelete && s.status !== 'voided' && !(s.returns || []).length && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px] text-red-600" onClick={() => voidSale(s)}><Ban className="w-3 h-3" /></Button>}
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))}
+            {!paged.length && <TableRow><TableCell colSpan={11} className="text-center text-xs text-muted-foreground py-8">No sales match the filters.</TableCell></TableRow>}
+          </TableBody>
+        </Table>
+      </div>
+      {/* mobile cards */}
+      <div className="sm:hidden space-y-2">
+        {paged.map(s => (
+          <Card key={s.id} className="p-3 cursor-pointer" onClick={() => openDetail(s)}>
+            <div className="flex items-center justify-between"><span className="font-mono text-xs font-bold">{s.saleCode}</span>{saleStatusBadge(s.status)}</div>
+            <div className="text-[11px] text-muted-foreground mt-1">{new Date(s.createdAt).toLocaleString()} · {s.customerName}</div>
+            <div className="flex justify-between items-center mt-2"><span className="text-xs">{(s.items || []).length} item(s)</span><span className="font-bold text-sm">{money(s.total)}</span></div>
+            {s.balanceDue > 0 && <div className="text-[11px] text-amber-600 mt-1">Balance due {money(s.balanceDue)}</div>}
+          </Card>
+        ))}
+      </div>
+      <Pager page={safePage} totalPages={totalPages} onPageChange={setPage} total={filtered.length} />
+
+      <SaleDetailModal sale={detail} open={!!detail} onOpenChange={o => { if (!o) setDetail(null) }}
+        onPayment={s => { setDetail(null); openPay(s) }} onReturn={s => { setDetail(null); openReturn(s) }} onVoid={voidSale}
+        canEdit={canEdit} canDelete={canDelete} refresh={() => detail && refreshDetail(detail.id)} />
+
+      {/* Add payment modal */}
+      <FullModal open={!!payDlg.sale} onOpenChange={o => { if (!o) setPayDlg(p => ({ ...p, sale: null })) }}
+        title={<span className="flex items-center gap-2"><Wallet className="w-5 h-5 text-emerald-600" />Add Payment — {payDlg.sale?.saleCode}</span>}
+        description={`Outstanding balance ${money(payDlg.sale?.balanceDue || 0)}. The payment reduces the customer's debt.`}
+        widthClass="max-w-md">
+        {payDlg.sale && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <div><Label className="text-xs">Method</Label>
+                <Select value={payDlg.method} onValueChange={v => setPayDlg(p => ({ ...p, method: v }))}>
+                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
+                </Select></div>
+              <div><Label className="text-xs">Amount (max {money(payDlg.sale.balanceDue)})</Label>
+                <Input type="number" step="0.01" value={payDlg.amount} onChange={e => setPayDlg(p => ({ ...p, amount: e.target.value }))} className="h-9 text-xs" /></div>
+            </div>
+            <div><Label className="text-xs">Reference (optional)</Label>
+              <Input value={payDlg.reference} onChange={e => setPayDlg(p => ({ ...p, reference: e.target.value }))} placeholder="e.g. TRF-123" className="h-9 text-xs" /></div>
+            <Button className="w-full bg-emerald-600 hover:bg-emerald-700 text-white" disabled={payDlg.submitting || !(Number(payDlg.amount) > 0)} onClick={submitPayment}>
+              {payDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}Record Payment
+            </Button>
+          </div>
+        )}
+      </FullModal>
+
+      {/* Return modal */}
+      <FullModal open={!!retDlg.sale} onOpenChange={o => { if (!o) setRetDlg(r => ({ ...r, sale: null })) }}
+        title={<span className="flex items-center gap-2"><Undo2 className="w-5 h-5 text-amber-600" />Return Items — {retDlg.sale?.saleCode}</span>}
+        description="Refunds reduce the customer's outstanding debt first (credit sales); the remainder is paid out by the chosen method. Restock puts units back into the warehouse."
+        widthClass="max-w-3xl">
+        {retDlg.sale && (
+          <div className="space-y-3">
+            <Table>
+              <TableHeader><TableRow>
+                <TableHead>Product</TableHead><TableHead className="text-center">Sold</TableHead>
+                <TableHead className="text-center">Already returned</TableHead><TableHead className="text-center">Return qty</TableHead>
+                <TableHead className="text-center">Restock</TableHead>
+              </TableRow></TableHeader>
+              <TableBody>
+                {(retDlg.sale.items || []).map(it => {
+                  const max = it.quantity - (it.returnedQty || 0)
+                  const line = retDlg.lines[it.id] || { qty: '', restock: true }
+                  return (
+                    <TableRow key={it.id}>
+                      <TableCell className="text-xs">{it.product?.name || `#${it.productId}`}<div className="text-[9px] text-muted-foreground font-mono">{it.product?.sku}</div></TableCell>
+                      <TableCell className="text-center text-xs">{it.quantity}</TableCell>
+                      <TableCell className="text-center text-xs">{it.returnedQty || 0}</TableCell>
+                      <TableCell className="text-center">
+                        <Input type="number" min={0} max={max} value={line.qty} disabled={max <= 0}
+                          onChange={e => setRetDlg(r => ({ ...r, lines: { ...r.lines, [it.id]: { ...line, qty: e.target.value } } }))}
+                          className="h-7 text-xs w-16 mx-auto" placeholder="0" />
+                      </TableCell>
+                      <TableCell className="text-center"><Switch checked={line.restock} onCheckedChange={v => setRetDlg(r => ({ ...r, lines: { ...r.lines, [it.id]: { ...line, restock: v } } }))} /></TableCell>
+                    </TableRow>
+                  )
+                })}
+              </TableBody>
+            </Table>
+            <div className="grid sm:grid-cols-2 gap-2">
+              <div><Label className="text-xs">Refund method</Label>
+                <Select value={retDlg.refundMethod} onValueChange={v => setRetDlg(r => ({ ...r, refundMethod: v }))}>
+                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
+                </Select></div>
+              <div><Label className="text-xs">Reason</Label>
+                <Select value={retDlg.reason} onValueChange={v => setRetDlg(r => ({ ...r, reason: v }))}>
+                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {['customer_return', 'damaged', 'wrong_item', 'warranty', 'price_adjustment'].map(r => <SelectItem key={r} value={r} className="text-xs">{r.replace(/_/g, ' ')}</SelectItem>)}
+                  </SelectContent>
+                </Select></div>
+            </div>
+            <Button className="w-full bg-amber-600 hover:bg-amber-700 text-white" disabled={retDlg.submitting} onClick={submitReturn}>
+              {retDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}Record Return
+            </Button>
+          </div>
+        )}
+      </FullModal>
+    </div>
+  )
+}
+
+// ─── Customers view ──────────────────────────────────────────
+
+function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, customers, load } = d
+  const canCreate = hasPermission(auth.role as any, 'customers:create' as Permission)
+  const canEdit = hasPermission(auth.role as any, 'customers:edit' as Permission)
+  const canDelete = hasPermission(auth.role as any, 'customers:delete' as Permission)
+
+  const [search, setSearch] = useState('')
+  const [debtOnly, setDebtOnly] = useState(false)
+  const [activeOnly, setActiveOnly] = useState(true)
+  const [page, setPage] = useState(1)
+  const [dlg, setDlg] = useState<{ open: boolean; edit: Cust | null; name: string; phone: string; email: string; address: string; notes: string; submitting: boolean }>({ open: false, edit: null, name: '', phone: '', email: '', address: '', notes: '', submitting: false })
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return customers.filter(c => {
+      if (activeOnly && !c.isActive) return false
+      if (debtOnly && (c.debt ?? 0) <= 0) return false
+      if (q && !c.name.toLowerCase().includes(q) && !(c.phone || '').toLowerCase().includes(q) && !(c.email || '').toLowerCase().includes(q)) return false
+      return true
+    })
+  }, [customers, search, debtOnly, activeOnly])
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PER_PAGE))
+  const safePage = Math.min(page, totalPages)
+  const paged = filtered.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE)
+
+  const openCreate = () => setDlg({ open: true, edit: null, name: '', phone: '', email: '', address: '', notes: '', submitting: false })
+  const openEdit = (c: Cust) => setDlg({ open: true, edit: c, name: c.name, phone: c.phone, email: c.email, address: c.address, notes: c.notes, submitting: false })
+
+  const submit = async () => {
+    if (!dlg.name.trim()) { toast({ title: 'Name is required', variant: 'destructive' }); return }
+    setDlg(s => ({ ...s, submitting: true }))
+    try {
+      const body: Record<string, unknown> = { name: dlg.name.trim(), phone: dlg.phone, email: dlg.email, address: dlg.address, notes: dlg.notes }
+      if (dlg.edit) {
+        await apiFetch(`/customers/${dlg.edit.id}`, { method: 'PUT', body: JSON.stringify(body) })
+        toast({ title: 'Customer updated' })
+      } else {
+        if (auth.enterpriseId) body.enterpriseId = auth.enterpriseId
+        await apiFetch('/customers', { method: 'POST', body: JSON.stringify(body) })
+        toast({ title: 'Customer created' })
+      }
+      setDlg(s => ({ ...s, open: false }))
+      await load()
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+    setDlg(s => ({ ...s, submitting: false }))
+  }
+
+  const toggleActive = async (c: Cust) => {
+    try {
+      await apiFetch(`/customers/${c.id}`, { method: 'PUT', body: JSON.stringify({ isActive: !c.isActive }) })
+      toast({ title: c.isActive ? 'Customer deactivated' : 'Customer activated' })
+      await load()
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+  }
+
+  const remove = async (c: Cust) => {
+    if (!confirm(`Delete customer "${c.name}"? Customers with sales history cannot be deleted.`)) return
+    try {
+      await apiFetch(`/customers/${c.id}`, { method: 'DELETE' })
+      toast({ title: 'Customer deleted' })
+      await load()
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="flex-1 min-w-[200px]"><Label className="text-[10px] text-muted-foreground">Search</Label>
+          <div className="relative"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }} placeholder="Name / phone / email" className="pl-7 h-8 text-xs" /></div>
+        </div>
+        <div className="flex items-center gap-2 pb-1">
+          <label className="flex items-center gap-1.5 text-xs"><Switch checked={activeOnly} onCheckedChange={setActiveOnly} />Active only</label>
+          <label className="flex items-center gap-1.5 text-xs"><Switch checked={debtOnly} onCheckedChange={v => { setDebtOnly(v); setPage(1) }} />Debtors only</label>
+        </div>
+        {canCreate && <Button onClick={openCreate} className="h-8 bg-emerald-600 hover:bg-emerald-700 text-white"><Plus className="w-3.5 h-3.5 mr-1" />New Customer</Button>}
+      </div>
+
+      <div className="hidden sm:block">
+        <Table>
+          <TableHeader><TableRow>
+            <TableHead>Customer</TableHead><TableHead>Contact</TableHead>
+            <TableHead className="text-center">Sales</TableHead><TableHead className="text-right">Total spent</TableHead>
+            <TableHead className="text-right">Outstanding debt</TableHead><TableHead>Last sale</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead>
+          </TableRow></TableHeader>
+          <TableBody>
+            {paged.map(c => (
+              <TableRow key={c.id}>
+                <TableCell>
+                  <div className="font-medium text-xs">{c.name}</div>
+                  {c.notes && <div className="text-[9px] text-muted-foreground line-clamp-1">{c.notes}</div>}
+                </TableCell>
+                <TableCell><div className="text-[11px]">{c.phone || '—'}</div><div className="text-[9px] text-muted-foreground">{c.email || ''}</div></TableCell>
+                <TableCell className="text-center text-xs">{c.saleCount ?? 0}</TableCell>
+                <TableCell className="text-right text-xs">{money(c.totalSpent)}</TableCell>
+                <TableCell className={`text-right text-xs font-semibold ${(c.debt ?? 0) > 0 ? 'text-amber-600' : 'text-muted-foreground'}`}>{money(c.debt)}</TableCell>
+                <TableCell className="text-[11px] text-muted-foreground">{c.lastSaleAt ? new Date(c.lastSaleAt).toLocaleDateString() : '—'}</TableCell>
+                <TableCell><Badge className={`${c.isActive ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400' : 'bg-slate-200 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400'} border-0 text-[10px]`}>{c.isActive ? 'active' : 'inactive'}</Badge></TableCell>
+                <TableCell className="text-right">
+                  <div className="flex items-center justify-end gap-1">
+                    {canEdit && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => openEdit(c)}><PencilIcon /></Button>}
+                    {canEdit && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => toggleActive(c)}>{c.isActive ? 'Deactivate' : 'Activate'}</Button>}
+                    {canDelete && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px] text-red-600" onClick={() => remove(c)}><Trash2 className="w-3 h-3" /></Button>}
+                  </div>
+                </TableCell>
+              </TableRow>
+            ))}
+            {!paged.length && <TableRow><TableCell colSpan={8} className="text-center text-xs text-muted-foreground py-8">No customers match.</TableCell></TableRow>}
+          </TableBody>
+        </Table>
+      </div>
+      {/* mobile cards */}
+      <div className="sm:hidden space-y-2">
+        {paged.map(c => (
+          <Card key={c.id} className="p-3">
+            <div className="flex items-center justify-between"><span className="font-semibold text-xs">{c.name}</span><Badge className={`${c.isActive ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'} border-0 text-[10px]`}>{c.isActive ? 'active' : 'inactive'}</Badge></div>
+            <div className="text-[11px] text-muted-foreground mt-0.5">{c.phone} {c.email}</div>
+            <div className="flex justify-between items-center mt-2 text-xs"><span>{c.saleCount ?? 0} sale(s) · {money(c.totalSpent)}</span><span className={(c.debt ?? 0) > 0 ? 'text-amber-600 font-bold' : 'text-muted-foreground'}>{money(c.debt)}</span></div>
+          </Card>
+        ))}
+      </div>
+      <Pager page={safePage} totalPages={totalPages} onPageChange={setPage} total={filtered.length} />
+
+      <FullModal open={dlg.open} onOpenChange={o => setDlg(s => ({ ...s, open: o }))}
+        title={dlg.edit ? `Edit — ${dlg.edit.name}` : 'New Customer'}
+        description={dlg.edit ? undefined : 'Credit sales require a customer — the balance due shows up in the Debts report.'}
+        widthClass="max-w-md">
+        <div className="space-y-3">
+          <div><Label className="text-xs">Name *</Label><Input value={dlg.name} onChange={e => setDlg(s => ({ ...s, name: e.target.value }))} className="h-9 text-xs" /></div>
+          <div className="grid grid-cols-2 gap-2">
+            <div><Label className="text-xs">Phone</Label><Input value={dlg.phone} onChange={e => setDlg(s => ({ ...s, phone: e.target.value }))} className="h-9 text-xs" /></div>
+            <div><Label className="text-xs">Email</Label><Input value={dlg.email} onChange={e => setDlg(s => ({ ...s, email: e.target.value }))} className="h-9 text-xs" /></div>
+          </div>
+          <div><Label className="text-xs">Address</Label><Input value={dlg.address} onChange={e => setDlg(s => ({ ...s, address: e.target.value }))} className="h-9 text-xs" /></div>
+          <div><Label className="text-xs">Notes</Label><Textarea value={dlg.notes} onChange={e => setDlg(s => ({ ...s, notes: e.target.value }))} className="text-xs" rows={2} /></div>
+          <Button className="w-full bg-emerald-600 hover:bg-emerald-700 text-white" disabled={dlg.submitting} onClick={submit}>
+            {dlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}{dlg.edit ? 'Save changes' : 'Create customer'}
+          </Button>
+        </div>
+      </FullModal>
+    </div>
+  )
+}
+
+const PencilIcon = () => <PencilIconInner />
+function PencilIconInner() {
+  return <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" /></svg>
+}
+
+// ─── KPI card ────────────────────────────────────────────────
+
+function Kpi({ label, value, sub, tone = 'default', icon }: { label: string; value: string; sub?: string; tone?: 'default' | 'good' | 'warn' | 'bad'; icon?: React.ReactNode }) {
+  const toneCls = tone === 'good' ? 'text-emerald-600 dark:text-emerald-400' : tone === 'warn' ? 'text-amber-600 dark:text-amber-400' : tone === 'bad' ? 'text-red-600 dark:text-red-400' : 'text-foreground'
+  return (
+    <Card className="p-3">
+      <div className="flex items-center justify-between">
+        <span className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide">{label}</span>
+        {icon}
+      </div>
+      <div className={`text-lg font-bold mt-0.5 ${toneCls}`}>{value}</div>
+      {sub && <div className="text-[10px] text-muted-foreground">{sub}</div>}
+    </Card>
+  )
+}
+
+// ─── Reports view ────────────────────────────────────────────
+
+type ReportTab = 'summary' | 'profit' | 'best' | 'closing' | 'more'
+
+function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, users, warehouses } = d
+  const canView = hasPermission(auth.role as any, 'reports:view' as Permission)
+
+  const [tab, setTab] = useState<ReportTab>('summary')
+  const [granularity, setGranularity] = useState('day')
+  const [from, setFrom] = useState(() => { const dt = new Date(); dt.setDate(dt.getDate() - 29); return dt.toISOString().slice(0, 10) })
+  const [to, setTo] = useState(() => new Date().toISOString().slice(0, 10))
+  const [limit, setLimit] = useState('10')
+  const [days, setDays] = useState('30')
+  const [closingDate, setClosingDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [cashierId, setCashierId] = useState('')
+
+  const [summary, setSummary] = useState<any>(null)
+  const [profit, setProfit] = useState<any>(null)
+  const [best, setBest] = useState<any>(null)
+  const [slow, setSlow] = useState<any>(null)
+  const [closing, setClosing] = useState<any>(null)
+  const [payments, setPayments] = useState<any>(null)
+  const [debts, setDebts] = useState<any>(null)
+  const [returns, setReturns] = useState<any>(null)
+  const [byCashier, setByCashier] = useState<any>(null)
+  const [byCustomer, setByCustomer] = useState<any>(null)
+  const [loading, setLoading] = useState(false)
+
+  const [sPage, setSPage] = useState(1)
+  const [pPage, setPPage] = useState(1)
+  const [clPage, setClPage] = useState(1)
+  const [crPage, setCrPage] = useState(1)
+  const [cPage, setCPage] = useState(1)
+
+  const fetchReport = useCallback(async (report: string, params: string, setter: (x: any) => void) => {
+    setLoading(true)
+    try { setter(await apiFetch<any>(`/sales/reports/${report}${params}`)) }
+    catch (e: any) { toast({ title: e.message, variant: 'destructive' }); setter(null) }
+    setLoading(false)
+  }, [])
+
+  useEffect(() => {
+    if (!canView) return
+    const range = `?from=${from}&to=${to}`
+    /* eslint-disable react-hooks/set-state-in-effect */
+    if (tab === 'summary') fetchReport('summary', `${range}&granularity=${granularity}`, setSummary)
+    else if (tab === 'profit') fetchReport('profit', `${range}&granularity=${granularity}`, setProfit)
+    else if (tab === 'best') fetchReport('best-sellers', `${range}&limit=${Number(limit) || 10}`, setBest)
+    else if (tab === 'closing') fetchReport('daily-closing', `?date=${closingDate}${cashierId ? `&cashierId=${cashierId}` : ''}`, setClosing)
+    else {
+      fetchReport('slow-movers', `?days=${Number(days) || 30}`, setSlow)
+      fetchReport('payments', range, setPayments)
+      fetchReport('debts', '', setDebts)
+      fetchReport('returns', range, setReturns)
+      fetchReport('by-cashier', range, setByCashier)
+      fetchReport('by-customer', range, setByCustomer)
+    }
+    /* eslint-enable react-hooks/set-state-in-effect */
+  }, [canView, tab, from, to, granularity, limit, days, closingDate, cashierId, fetchReport])
+
+  if (!canView) return <div className="text-center text-sm text-muted-foreground py-12">You do not have the reports:view permission.</div>
+
+  const sTotals = summary?.totals || {}
+  const buckets = summary?.buckets || []
+  const chartData = buckets.map((b: any) => ({ bucket: b.bucket.length > 10 ? b.bucket.slice(5) : b.bucket, Revenue: b.revenue, Profit: b.profit, Sales: b.saleCount }))
+
+  const profitByProduct = profit?.byProduct || []
+  const pTotalPages = Math.max(1, Math.ceil(profitByProduct.length / PER_PAGE))
+  const pSafe = Math.min(pPage, pTotalPages)
+  const pagedProfit = profitByProduct.slice((pSafe - 1) * PER_PAGE, pSafe * PER_PAGE)
+
+  const closingSales = closing?.sales || []
+  const clTotalPages = Math.max(1, Math.ceil(closingSales.length / PER_PAGE))
+  const clSafe = Math.min(clPage, clTotalPages)
+  const pagedClosing = closingSales.slice((clSafe - 1) * PER_PAGE, clSafe * PER_PAGE)
+
+  const returnsList = returns?.list || []
+  const crTotalPages = Math.max(1, Math.ceil(returnsList.length / PER_PAGE))
+  const crSafe = Math.min(crPage, crTotalPages)
+  const pagedReturns = returnsList.slice((crSafe - 1) * PER_PAGE, crSafe * PER_PAGE)
+
+  const byCustRows = byCustomer?.rows || []
+  const cTotalPages = Math.max(1, Math.ceil(byCustRows.length / PER_PAGE))
+  const cSafe = Math.min(cPage, cTotalPages)
+  const pagedByCust = byCustRows.slice((cSafe - 1) * PER_PAGE, cSafe * PER_PAGE)
+
+  const debtRows = debts?.customers || []
+
+  return (
+    <div className="space-y-3">
+      <Tabs value={tab} onValueChange={v => setTab(v as ReportTab)}>
+        <TabsList className="h-9">
+          <TabsTrigger value="summary" className="text-xs gap-1"><BarChart3 className="w-3.5 h-3.5" />Sales Summary</TabsTrigger>
+          <TabsTrigger value="profit" className="text-xs gap-1"><TrendingUp className="w-3.5 h-3.5" />Profit</TabsTrigger>
+          <TabsTrigger value="best" className="text-xs gap-1"><TrendingDown className="w-3.5 h-3.5" />Best Sellers</TabsTrigger>
+          <TabsTrigger value="closing" className="text-xs gap-1"><Banknote className="w-3.5 h-3.5" />Daily Closing</TabsTrigger>
+          <TabsTrigger value="more" className="text-xs gap-1"><ChevronDown className="w-3.5 h-3.5" />More Reports</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="summary" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
+              <Select value={granularity} onValueChange={setGranularity}><SelectTrigger className="h-8 text-xs w-24"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="day" className="text-xs">Day</SelectItem><SelectItem value="week" className="text-xs">Week</SelectItem><SelectItem value="month" className="text-xs">Month</SelectItem></SelectContent></Select></div>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2">
+            <Kpi label="Revenue" value={money(sTotals.revenue)} sub={`${num(sTotals.saleCount)} sales`} tone="good" />
+            <Kpi label="Avg sale" value={money(sTotals.avgSale)} />
+            <Kpi label="Profit" value={money(sTotals.profit)} tone="good" />
+            <Kpi label="Collected" value={money(sTotals.collected)} />
+            <Kpi label="Outstanding" value={money(sTotals.outstanding)} tone={(sTotals.outstanding ?? 0) > 0 ? 'warn' : 'default'} />
+            <Kpi label="Discounts" value={money(sTotals.discountTotal)} tone="bad" />
+            <Kpi label="Tax" value={money(sTotals.taxTotal)} />
+            <Kpi label="Sales count" value={num(sTotals.saleCount)} />
+          </div>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Revenue & profit by {granularity}</CardTitle></CardHeader>
+            <CardContent className="h-64">
+              {chartData.length ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={chartData}>
+                    <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                    <XAxis dataKey="bucket" tick={{ fontSize: 10 }} />
+                    <YAxis tick={{ fontSize: 10 }} />
+                    <RTooltip formatter={(v: any) => money(Number(v))} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Line type="monotone" dataKey="Revenue" stroke="#10b981" strokeWidth={2} dot={false} />
+                    <Line type="monotone" dataKey="Profit" stroke="#f59e0b" strokeWidth={2} dot={false} />
+                  </LineChart>
+                </ResponsiveContainer>
+              ) : <div className="h-full flex items-center justify-center text-xs text-muted-foreground">No sales in this period.</div>}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Period breakdown</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Period</TableHead><TableHead className="text-center">Sales</TableHead><TableHead className="text-right">Subtotal</TableHead>
+                  <TableHead className="text-right">Discount</TableHead><TableHead className="text-right">Tax</TableHead><TableHead className="text-right">Revenue</TableHead>
+                  <TableHead className="text-right">Avg sale</TableHead><TableHead className="text-right">Profit</TableHead><TableHead className="text-right">Collected</TableHead><TableHead className="text-right">Outstanding</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {buckets.slice().reverse().map((b: any) => (
+                    <TableRow key={b.bucket}>
+                      <TableCell className="font-mono text-xs">{b.bucket}</TableCell>
+                      <TableCell className="text-center text-xs">{b.saleCount}</TableCell>
+                      <TableCell className="text-right text-xs">{money(b.grossSubtotal)}</TableCell>
+                      <TableCell className="text-right text-xs text-red-600">-{money(b.discountTotal)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(b.taxTotal)}</TableCell>
+                      <TableCell className="text-right text-xs font-semibold">{money(b.revenue)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(b.avgSale)}</TableCell>
+                      <TableCell className="text-right text-xs text-emerald-600 font-medium">{money(b.profit)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(b.collected)}</TableCell>
+                      <TableCell className="text-right text-xs text-amber-600">{money(b.outstanding)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!buckets.length && <TableRow><TableCell colSpan={10} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="profit" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
+              <Select value={granularity} onValueChange={setGranularity}><SelectTrigger className="h-8 text-xs w-24"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="day" className="text-xs">Day</SelectItem><SelectItem value="week" className="text-xs">Week</SelectItem><SelectItem value="month" className="text-xs">Month</SelectItem></SelectContent></Select></div>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+            <Kpi label="Net revenue" value={money(profit?.totals?.revenue)} tone="good" />
+            <Kpi label="Cost of goods" value={money(profit?.totals?.cost)} />
+            <Kpi label="Profit" value={money(profit?.totals?.profit)} tone="good" sub="revenue − COGS (net of returns)" />
+            <Kpi label="Margin" value={`${profit?.totals?.margin ?? 0}%`} />
+          </div>
+          <div className="grid lg:grid-cols-2 gap-3">
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm">Profit by period</CardTitle></CardHeader>
+              <CardContent className="h-56">
+                {(profit?.byPeriod || []).length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={(profit?.byPeriod || []).map((x: any) => ({ bucket: String(x.bucket).length > 10 ? String(x.bucket).slice(5) : x.bucket, Revenue: x.revenue, Cost: x.cost, Profit: x.profit }))}>
+                      <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                      <XAxis dataKey="bucket" tick={{ fontSize: 10 }} />
+                      <YAxis tick={{ fontSize: 10 }} />
+                      <RTooltip formatter={(v: any) => money(Number(v))} />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      <Bar dataKey="Revenue" fill="#10b981" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="Cost" fill="#94a3b8" radius={[3, 3, 0, 0]} />
+                      <Bar dataKey="Profit" fill="#f59e0b" radius={[3, 3, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : <div className="h-full flex items-center justify-center text-xs text-muted-foreground">No data.</div>}
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm">Margin by period</CardTitle></CardHeader>
+              <CardContent className="h-56">
+                {(profit?.byPeriod || []).length ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={(profit?.byPeriod || []).map((x: any) => ({ bucket: String(x.bucket).length > 10 ? String(x.bucket).slice(5) : x.bucket, Margin: x.margin }))}>
+                      <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                      <XAxis dataKey="bucket" tick={{ fontSize: 10 }} />
+                      <YAxis tick={{ fontSize: 10 }} unit="%" />
+                      <RTooltip formatter={(v: any) => `${v}%`} />
+                      <Line type="monotone" dataKey="Margin" stroke="#8b5cf6" strokeWidth={2} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                ) : <div className="h-full flex items-center justify-center text-xs text-muted-foreground">No data.</div>}
+              </CardContent>
+            </Card>
+          </div>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Profit by product</CardTitle>
+              <CardDescription className="text-[10px]">Unit costs are captured from FIFO lots at sale time (the purchase cost recorded at stock-in), so profit figures are accurate. Returns are netted.</CardDescription></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Product</TableHead><TableHead className="text-center">Sold</TableHead><TableHead className="text-center">Returned</TableHead>
+                  <TableHead className="text-center">Net qty</TableHead><TableHead className="text-right">Gross revenue</TableHead><TableHead className="text-right">Refunds</TableHead>
+                  <TableHead className="text-right">Net revenue</TableHead><TableHead className="text-right">COGS</TableHead><TableHead className="text-right">Profit</TableHead><TableHead className="text-right">Margin</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {pagedProfit.map((p: any) => (
+                    <TableRow key={p.productId}>
+                      <TableCell><div className="text-xs font-medium">{p.name}</div><div className="text-[9px] text-muted-foreground font-mono">{p.sku}</div></TableCell>
+                      <TableCell className="text-center text-xs">{p.qtySold}</TableCell>
+                      <TableCell className="text-center text-xs">{p.returnedQty || 0}</TableCell>
+                      <TableCell className="text-center text-xs font-medium">{p.netQtySold}</TableCell>
+                      <TableCell className="text-right text-xs">{money(p.grossRevenue)}</TableCell>
+                      <TableCell className="text-right text-xs text-red-600">-{money(p.refunded)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(p.netRevenue)}</TableCell>
+                      <TableCell className="text-right text-xs text-muted-foreground">{money(p.cost)}</TableCell>
+                      <TableCell className={`text-right text-xs font-semibold ${p.profit >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>{money(p.profit)}</TableCell>
+                      <TableCell className="text-right text-xs">{p.margin}%</TableCell>
+                    </TableRow>
+                  ))}
+                  {!pagedProfit.length && <TableRow><TableCell colSpan={10} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+              <div className="px-4 pb-3"><Pager page={pSafe} totalPages={pTotalPages} onPageChange={setPPage} total={profitByProduct.length} /></div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="best" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Top N</Label>
+              <Select value={limit} onValueChange={setLimit}><SelectTrigger className="h-8 text-xs w-20"><SelectValue /></SelectTrigger><SelectContent>{['5', '10', '20', '50'].map(n => <SelectItem key={n} value={n} className="text-xs">{n}</SelectItem>)}</SelectContent></Select></div>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid lg:grid-cols-2 gap-3">
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><TrendingUp className="w-4 h-4 text-emerald-600" />Top by quantity</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow><TableHead>#</TableHead><TableHead>Product</TableHead><TableHead className="text-center">Net qty</TableHead><TableHead className="text-right">Net revenue</TableHead></TableRow></TableHeader>
+                  <TableBody>
+                    {(best?.byQty || []).map((p: any, i: number) => (
+                      <TableRow key={p.productId}><TableCell className="text-xs text-muted-foreground w-8">{i + 1}</TableCell>
+                        <TableCell><div className="text-xs font-medium">{p.name}</div><div className="text-[9px] text-muted-foreground font-mono">{p.sku}</div></TableCell>
+                        <TableCell className="text-center text-xs font-semibold">{num(p.netQty)} {p.unit}</TableCell>
+                        <TableCell className="text-right text-xs">{money(p.netRevenue)}</TableCell></TableRow>
+                    ))}
+                    {!(best?.byQty || []).length && <TableRow><TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Coins className="w-4 h-4 text-amber-600" />Top by revenue</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow><TableHead>#</TableHead><TableHead>Product</TableHead><TableHead className="text-center">Net qty</TableHead><TableHead className="text-right">Net revenue</TableHead></TableRow></TableHeader>
+                  <TableBody>
+                    {(best?.byRevenue || []).map((p: any, i: number) => (
+                      <TableRow key={p.productId}><TableCell className="text-xs text-muted-foreground w-8">{i + 1}</TableCell>
+                        <TableCell><div className="text-xs font-medium">{p.name}</div><div className="text-[9px] text-muted-foreground font-mono">{p.sku}</div></TableCell>
+                        <TableCell className="text-center text-xs">{num(p.netQty)}</TableCell>
+                        <TableCell className="text-right text-xs font-semibold">{money(p.netRevenue)}</TableCell></TableRow>
+                    ))}
+                    {!(best?.byRevenue || []).length && <TableRow><TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          </div>
+          {slow && (
+            <div className="grid lg:grid-cols-2 gap-3">
+              <Card>
+                <CardHeader className="pb-1">
+                  <CardTitle className="text-sm flex items-center gap-1.5"><PackageX className="w-4 h-4 text-red-500" />Dead stock <span className="text-[10px] font-normal text-muted-foreground">(in stock, never sold)</span></CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <div className="max-h-64 overflow-y-auto ims-scroll">
+                    <Table>
+                      <TableHeader><TableRow><TableHead>Product</TableHead><TableHead className="text-right">In stock</TableHead></TableRow></TableHeader>
+                      <TableBody>
+                        {(slow?.deadStock || []).map((p: any) => (
+                          <TableRow key={p.productId}><TableCell><div className="text-xs">{p.name}</div><div className="text-[9px] text-muted-foreground font-mono">{p.sku}</div></TableCell>
+                            <TableCell className="text-right text-xs">{num(p.totalQty)}</TableCell></TableRow>
+                        ))}
+                        {!(slow?.deadStock || []).length && <TableRow><TableCell colSpan={2} className="text-center text-xs text-muted-foreground py-6">None — every in-stock product has sold at least once.</TableCell></TableRow>}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardHeader className="pb-1">
+                  <CardTitle className="text-sm flex items-center gap-1.5"><Package className="w-4 h-4 text-amber-500" />Slow movers <span className="text-[10px] font-normal text-muted-foreground">(no sale in {slow?.days ?? 30} days)</span></CardTitle>
+                </CardHeader>
+                <CardContent className="p-0">
+                  <div className="max-h-64 overflow-y-auto ims-scroll">
+                    <Table>
+                      <TableHeader><TableRow><TableHead>Product</TableHead><TableHead className="text-right">In stock</TableHead><TableHead>Last sale</TableHead></TableRow></TableHeader>
+                      <TableBody>
+                        {(slow?.slowMovers || []).map((p: any) => (
+                          <TableRow key={p.productId}><TableCell><div className="text-xs">{p.name}</div><div className="text-[9px] text-muted-foreground font-mono">{p.sku}</div></TableCell>
+                            <TableCell className="text-right text-xs">{num(p.totalQty)}</TableCell>
+                            <TableCell className="text-xs text-muted-foreground">{p.lastSaleAt ? new Date(p.lastSaleAt).toLocaleDateString() : '—'}</TableCell></TableRow>
+                        ))}
+                        {!(slow?.slowMovers || []).length && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-6">None.</TableCell></TableRow>}
+                      </TableBody>
+                    </Table>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="closing" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">Date</Label><Input type="date" value={closingDate} onChange={e => setClosingDate(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div className="w-48"><Label className="text-[10px] text-muted-foreground">Cashier</Label>
+              <PaginatedCombobox items={users.map(u => ({ value: String(u.id), label: u.fullName, sublabel: u.username }))} value={cashierId} onChange={v => setCashierId(v === '_all' ? '' : v)} allLabel="All cashiers" compact /></div>
+            <Button variant="outline" className="h-8 text-xs" onClick={() => window.print()}><Printer className="w-3.5 h-3.5 mr-1" />Print</Button>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-2">
+            <Kpi label="Expected cash" value={money(closing?.expectedCash)} tone="good" sub="cash in − cash refunds" />
+            <Kpi label="Sales" value={num(closing?.totals?.saleCount)} />
+            <Kpi label="Revenue" value={money(closing?.totals?.revenue)} />
+            <Kpi label="Collected" value={money(closing?.totals?.collected)} />
+            <Kpi label="Refunded" value={money(closing?.totals?.refunds)} tone="bad" />
+            <Kpi label="Outstanding" value={money(closing?.totals?.outstanding)} tone={(closing?.totals?.outstanding ?? 0) > 0 ? 'warn' : 'default'} />
+          </div>
+          <div className="grid lg:grid-cols-2 gap-3">
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm">Payments by method</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow><TableHead>Method</TableHead><TableHead className="text-center">Count</TableHead><TableHead className="text-right">Total</TableHead></TableRow></TableHeader>
+                  <TableBody>
+                    {(closing?.paymentsByMethod || []).map((m: any) => (
+                      <TableRow key={m.method}><TableCell className="text-xs font-medium">{methodLabel(m.method)}</TableCell>
+                        <TableCell className="text-center text-xs">{m.count}</TableCell>
+                        <TableCell className="text-right text-xs font-semibold">{money(m.total)}</TableCell></TableRow>
+                    ))}
+                    {!(closing?.paymentsByMethod || []).length && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-6">No payments.</TableCell></TableRow>}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm">Refunds by method</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow><TableHead>Method</TableHead><TableHead className="text-center">Count</TableHead><TableHead className="text-right">Refunded</TableHead><TableHead className="text-right">Cash out</TableHead></TableRow></TableHeader>
+                  <TableBody>
+                    {(closing?.refundsByMethod || []).map((m: any) => (
+                      <TableRow key={m.method}><TableCell className="text-xs font-medium">{methodLabel(m.method)}</TableCell>
+                        <TableCell className="text-center text-xs">{m.count}</TableCell>
+                        <TableCell className="text-right text-xs">{money(m.refunded)}</TableCell>
+                        <TableCell className="text-right text-xs text-red-600">-{money(m.cashOut)}</TableCell></TableRow>
+                    ))}
+                    {!(closing?.refundsByMethod || []).length && <TableRow><TableCell colSpan={4} className="text-center text-xs text-muted-foreground py-6">No refunds.</TableCell></TableRow>}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          </div>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Sales of {closing?.date || ''}</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Sale</TableHead><TableHead>Time</TableHead><TableHead>Customer</TableHead><TableHead>Cashier</TableHead>
+                  <TableHead className="text-right">Total</TableHead><TableHead className="text-right">Paid</TableHead><TableHead className="text-right">Balance</TableHead><TableHead>Status</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {pagedClosing.map((s: any) => (
+                    <TableRow key={s.id}>
+                      <TableCell className="font-mono text-xs">{s.saleCode}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{new Date(s.createdAt).toLocaleTimeString()}</TableCell>
+                      <TableCell className="text-xs">{s.customerName}</TableCell>
+                      <TableCell className="text-xs">{s.cashierName || '—'}</TableCell>
+                      <TableCell className="text-right text-xs font-semibold">{money(s.total)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(s.amountPaid)}</TableCell>
+                      <TableCell className="text-right text-xs">{money(s.balanceDue)}</TableCell>
+                      <TableCell>{saleStatusBadge(s.status)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!pagedClosing.length && <TableRow><TableCell colSpan={8} className="text-center text-xs text-muted-foreground py-6">No sales on this date.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+              <div className="px-4 pb-3"><Pager page={clSafe} totalPages={clTotalPages} onPageChange={setClPage} total={closingSales.length} /></div>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="more" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Slow-mover window (days)</Label><Input type="number" value={days} onChange={e => setDays(e.target.value)} className="h-8 text-xs w-20" /></div>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+
+          {/* Payments by method */}
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Wallet className="w-4 h-4 text-emerald-600" />Payments by method</CardTitle>
+              <CardDescription className="text-[10px]">Collected {money(payments?.totals?.collected)} · refunds {money(payments?.totals?.refunds)} · net {money(payments?.totals?.net)}</CardDescription></CardHeader>
+            <CardContent className="space-y-2">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                {(payments?.byMethod || []).map((m: any) => (
+                  <div key={m.method} className="border rounded-md p-2 text-center">
+                    <div className="text-[10px] text-muted-foreground">{methodLabel(m.method)}</div>
+                    <div className="text-sm font-bold">{money(m.total)}</div>
+                    <div className="text-[9px] text-muted-foreground">{m.count} payment(s)</div>
+                  </div>
+                ))}
+                {!(payments?.byMethod || []).length && <div className="col-span-full text-center text-xs text-muted-foreground py-4">No payments in range.</div>}
+              </div>
+              {(payments?.byDay || []).length > 0 && (
+                <div className="h-48">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={pivotByDay(payments.byDay)}>
+                      <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                      <XAxis dataKey="day" tick={{ fontSize: 9 }} />
+                      <YAxis tick={{ fontSize: 9 }} />
+                      <RTooltip formatter={(v: any) => money(Number(v))} />
+                      <Legend wrapperStyle={{ fontSize: 11 }} />
+                      {PAYMENT_METHODS.map(m => <Bar key={m.value} dataKey={m.label} stackId="p" fill={PIE_COLORS[PAYMENT_METHODS.indexOf(m) % PIE_COLORS.length]} />)}
+                    </BarChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          {/* Customer debts */}
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><AlertTriangle className="w-4 h-4 text-amber-500" />Customer debts (credit sales)</CardTitle>
+              <CardDescription className="text-[10px]">Total outstanding: {money(debts?.totalOutstanding)}</CardDescription></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow><TableHead>Customer</TableHead><TableHead>Contact</TableHead><TableHead className="text-center">Credit sales</TableHead><TableHead className="text-right">Debt</TableHead><TableHead>Newest credit sale</TableHead></TableRow></TableHeader>
+                <TableBody>
+                  {debtRows.map((c: any) => (
+                    <TableRow key={c.customerId}>
+                      <TableCell className="text-xs font-medium">{c.name}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{c.phone || c.email || '—'}</TableCell>
+                      <TableCell className="text-center text-xs">{c.creditSaleCount}</TableCell>
+                      <TableCell className="text-right text-xs font-bold text-amber-600">{money(c.debt)}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{c.newestDebtAt ? new Date(c.newestDebtAt).toLocaleDateString() : '—'}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!debtRows.length && <TableRow><TableCell colSpan={5} className="text-center text-xs text-muted-foreground py-6">No outstanding debts.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+
+          {/* Returns */}
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Undo2 className="w-4 h-4 text-orange-500" />Returns & refunds</CardTitle>
+              <CardDescription className="text-[10px]">{num(returns?.totals?.count)} return(s) · refunded {money(returns?.totals?.refunded)} · {num(returns?.totals?.qtyReturned)} unit(s) returned · {num(returns?.totals?.restockedQty)} restocked</CardDescription></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Date</TableHead><TableHead>Sale</TableHead><TableHead>Product</TableHead><TableHead className="text-center">Qty</TableHead>
+                  <TableHead className="text-right">Refund</TableHead><TableHead>Method</TableHead><TableHead>Reason</TableHead><TableHead>Restocked</TableHead><TableHead>Cashier</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {pagedReturns.map((r: any) => (
+                    <TableRow key={r.id}>
+                      <TableCell className="text-xs text-muted-foreground">{new Date(r.returnedAt).toLocaleDateString()}</TableCell>
+                      <TableCell className="font-mono text-xs">{r.saleCode}</TableCell>
+                      <TableCell className="text-xs">{r.productName}</TableCell>
+                      <TableCell className="text-center text-xs">{r.quantity}</TableCell>
+                      <TableCell className="text-right text-xs text-red-600">-{money(r.refundAmount)}</TableCell>
+                      <TableCell className="text-xs">{methodLabel(r.refundMethod)}</TableCell>
+                      <TableCell className="text-xs">{r.reason.replace(/_/g, ' ')}{r.appliedToBalance > 0 ? <span className="text-amber-600"> · {money(r.appliedToBalance)} to debt</span> : ''}</TableCell>
+                      <TableCell className="text-center">{r.restock ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 inline" /> : '—'}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{r.cashierName || '—'}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!pagedReturns.length && <TableRow><TableCell colSpan={9} className="text-center text-xs text-muted-foreground py-6">No returns in range.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+              <div className="px-4 pb-3"><Pager page={crSafe} totalPages={crTotalPages} onPageChange={setCrPage} total={returnsList.length} /></div>
+            </CardContent>
+          </Card>
+
+          <div className="grid lg:grid-cols-2 gap-3">
+            {/* By cashier */}
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><UsersIcon className="w-4 h-4 text-blue-500" />Sales by cashier</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <div className="max-h-72 overflow-y-auto ims-scroll">
+                  <Table>
+                    <TableHeader><TableRow><TableHead>Cashier</TableHead><TableHead className="text-center">Sales</TableHead><TableHead className="text-right">Revenue</TableHead><TableHead className="text-right">Avg</TableHead><TableHead className="text-right">Outstanding</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {(byCashier?.rows || []).map((r: any) => (
+                        <TableRow key={`${r.cashierId}`}>
+                          <TableCell><div className="text-xs font-medium">{r.cashierName}</div><div className="text-[9px] text-muted-foreground">{r.cashierUsername}</div></TableCell>
+                          <TableCell className="text-center text-xs">{r.saleCount}</TableCell>
+                          <TableCell className="text-right text-xs font-semibold">{money(r.revenue)}</TableCell>
+                          <TableCell className="text-right text-xs">{money(r.avgSale)}</TableCell>
+                          <TableCell className="text-right text-xs text-amber-600">{money(r.outstanding)}</TableCell>
+                        </TableRow>
+                      ))}
+                      {!(byCashier?.rows || []).length && <TableRow><TableCell colSpan={5} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                    </TableBody>
+                  </Table>
+                </div>
+              </CardContent>
+            </Card>
+            {/* By customer */}
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Contact className="w-4 h-4 text-violet-500" />Sales by customer</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <div className="max-h-72 overflow-y-auto ims-scroll">
+                  <Table>
+                    <TableHeader><TableRow><TableHead>Customer</TableHead><TableHead className="text-center">Sales</TableHead><TableHead className="text-right">Revenue</TableHead><TableHead className="text-right">Avg</TableHead><TableHead className="text-right">Outstanding</TableHead></TableRow></TableHeader>
+                    <TableBody>
+                      {pagedByCust.map((r: any) => (
+                        <TableRow key={`${r.customerId}`}>
+                          <TableCell className="text-xs font-medium">{r.customerName || 'Walk-in'}</TableCell>
+                          <TableCell className="text-center text-xs">{r.saleCount}</TableCell>
+                          <TableCell className="text-right text-xs font-semibold">{money(r.revenue)}</TableCell>
+                          <TableCell className="text-right text-xs">{money(r.avgSale)}</TableCell>
+                          <TableCell className="text-right text-xs text-amber-600">{money(r.outstanding)}</TableCell>
+                        </TableRow>
+                      ))}
+                      {!pagedByCust.length && <TableRow><TableCell colSpan={5} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                    </TableBody>
+                  </Table>
+                  <div className="px-4 pb-3"><Pager page={cSafe} totalPages={cTotalPages} onPageChange={setCPage} total={byCustRows.length} /></div>
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        </TabsContent>
+      </Tabs>
+    </div>
+  )
+}
+
+/** Pivot [{day, method, total}] rows into [{day, Cash: n, Card: n, ...}] for stacked bars. */
+function pivotByDay(rows: Array<{ day: string; method: string; total: number }>) {
+  const map = new Map<string, Record<string, number | string>>()
+  for (const r of rows) {
+    const cur = (map.get(r.day) || { day: r.day.length > 10 ? r.day.slice(5) : r.day }) as Record<string, number | string>
+    const label = methodLabel(r.method)
+    cur[label] = (Number(cur[label]) || 0) + Number(r.total)
+    map.set(r.day, cur)
+  }
+  return Array.from(map.values())
+}
+
+// ─── Main export ─────────────────────────────────────────────
+
+export default function SalesSection({ view }: { view: 'sales' | 'customers' | 'reports' }) {
+  const d = useSalesData()
+  if (view === 'customers') {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center gap-2">
+          <Contact className="w-5 h-5 text-violet-500" />
+          <h1 className="text-lg font-bold">Customers</h1>
+          <span className="text-xs text-muted-foreground">customer directory · credit/debt tracking</span>
+        </div>
+        <CustomersView d={d} />
+      </div>
+    )
+  }
+  if (view === 'reports') {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center gap-2">
+          <BarChart3 className="w-5 h-5 text-emerald-600" />
+          <h1 className="text-lg font-bold">Reports</h1>
+          <span className="text-xs text-muted-foreground">sales summary · profit · best sellers · daily closing</span>
+        </div>
+        <ReportsView d={d} />
+      </div>
+    )
+  }
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2">
+        <ShoppingBag className="w-5 h-5 text-emerald-600" />
+        <h1 className="text-lg font-bold">Sales</h1>
+        <span className="text-xs text-muted-foreground">point of sale · history · payments · returns</span>
+      </div>
+      <Tabs defaultValue="pos">
+        <TabsList className="h-9">
+          <TabsTrigger value="pos" className="text-xs gap-1"><ShoppingBag className="w-3.5 h-3.5" />New Sale (POS)</TabsTrigger>
+          <TabsTrigger value="history" className="text-xs gap-1"><Receipt className="w-3.5 h-3.5" />Sales History</TabsTrigger>
+        </TabsList>
+        <TabsContent value="pos" className="mt-3"><PosView d={d} /></TabsContent>
+        <TabsContent value="history" className="mt-3"><HistoryView d={d} /></TabsContent>
+      </Tabs>
+    </div>
+  )
+}

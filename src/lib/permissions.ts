@@ -119,6 +119,18 @@ export const ALL_PERMISSIONS = [
   'attachments:delete',
   // Lots
   'lots:view',
+  // Sales (POS)
+  'sales:view',
+  'sales:create',
+  'sales:edit',
+  'sales:delete',
+  // Customers
+  'customers:view',
+  'customers:create',
+  'customers:edit',
+  'customers:delete',
+  // Reports (sales & inventory)
+  'reports:view',
   // Analytics
   'analytics:view',
   // Features
@@ -151,6 +163,9 @@ export const PERMISSION_GROUPS: { key: string; label: string; perms: string[] }[
   { key: 'non_returnables', label: 'Non-Returnables', perms: ['non_returnables:view', 'non_returnables:create', 'non_returnables:edit'] },
   { key: 'attachments', label: 'Attachments', perms: ['attachments:view', 'attachments:create', 'attachments:edit', 'attachments:delete'] },
   { key: 'lots', label: 'Lots', perms: ['lots:view'] },
+  { key: 'sales', label: 'Sales (POS)', perms: ['sales:view', 'sales:create', 'sales:edit', 'sales:delete'] },
+  { key: 'customers', label: 'Customers', perms: ['customers:view', 'customers:create', 'customers:edit', 'customers:delete'] },
+  { key: 'reports', label: 'Reports', perms: ['reports:view'] },
   { key: 'features', label: 'Features', perms: ['features:view', 'features:edit'] },
   { key: 'permissions', label: 'Permission Management', perms: ['permissions:view', 'permissions:manage'] },
 ]
@@ -176,6 +191,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'suppliers:view', 'suppliers:create', 'suppliers:edit', 'suppliers:delete',
       'stock_in:view', 'stock_in:create', 'stock_in:edit', 'stock_in:delete',
       'stock_out:view', 'stock_out:create', 'stock_out:edit', 'stock_out:delete',
+      'sales:view', 'sales:create', 'sales:edit', 'sales:delete',
+      'customers:view', 'customers:create', 'customers:edit', 'customers:delete',
+      'reports:view',
       'returns:view', 'returns:create', 'returns:edit',
       'non_returnables:view', 'non_returnables:create', 'non_returnables:edit',
       'attachments:view', 'attachments:create', 'attachments:edit', 'attachments:delete',
@@ -196,6 +214,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'suppliers:view', 'suppliers:create', 'suppliers:edit',
       'stock_in:view', 'stock_in:create', 'stock_in:edit',
       'stock_out:view', 'stock_out:create', 'stock_out:edit',
+      'sales:view', 'sales:create', 'sales:edit',
+      'customers:view', 'customers:create', 'customers:edit',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view', 'non_returnables:create',
       'attachments:view', 'attachments:create', 'attachments:edit',
@@ -216,6 +237,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'suppliers:view',
       'stock_in:view', 'stock_in:create', 'stock_in:edit',
       'stock_out:view', 'stock_out:create', 'stock_out:edit',
+      'sales:view', 'sales:create', 'sales:edit',
+      'customers:view', 'customers:create', 'customers:edit',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view', 'non_returnables:create',
       'attachments:view', 'attachments:create', 'attachments:edit',
@@ -231,6 +255,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'orders:view', 'orders:create', 'orders:edit',
       'stock_in:view', 'stock_in:create', 'stock_in:edit',
       'stock_out:view', 'stock_out:create', 'stock_out:edit',
+      'sales:view', 'sales:create', 'sales:edit',
+      'customers:view', 'customers:create', 'customers:edit',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view', 'non_returnables:create',
       'attachments:view', 'attachments:create',
@@ -249,6 +276,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'suppliers:view',
       'stock_in:view', 'stock_in:create', 'stock_in:edit',
       'stock_out:view', 'stock_out:create', 'stock_out:edit',
+      'sales:view', 'sales:create', 'sales:edit',
+      'customers:view', 'customers:create', 'customers:edit',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view', 'non_returnables:create',
       'attachments:view', 'attachments:create', 'attachments:edit',
@@ -264,6 +294,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'orders:view', 'orders:create', 'orders:edit',
       'stock_in:view', 'stock_in:create', 'stock_in:edit',
       'stock_out:view', 'stock_out:create', 'stock_out:edit',
+      'sales:view', 'sales:create', 'sales:edit',
+      'customers:view', 'customers:create', 'customers:edit',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view', 'non_returnables:create',
       'attachments:view', 'attachments:create',
@@ -283,6 +316,9 @@ const ROLE_DEFAULTS: Record<string, { perms: string[]; delegatable: string[] }> 
       'suppliers:view',
       'stock_in:view', 'stock_in:create',
       'stock_out:view', 'stock_out:create',
+      'sales:view', 'sales:create',
+      'customers:view',
+      'reports:view',
       'returns:view', 'returns:create',
       'non_returnables:view',
       'attachments:view', 'attachments:create',
@@ -520,6 +556,41 @@ export async function seedAllExistingUsers(): Promise<{ seeded: number; skipped:
     seeded++
   }
   return { seeded, skipped }
+}
+
+/** Backfill: ensure every existing non-super user has every ability listed in
+ *  ROLE_DEFAULTS for their role. Runs at app startup (instrumentation.ts) so
+ *  abilities added in later releases (e.g. the Sales/POS module permissions)
+ *  automatically appear for already-created users — existing grants are never
+ *  downgraded or revoked, only missing rows are added. */
+export async function backfillPermissionDefaults(): Promise<{ granted: number; users: number }> {
+  const users = await orm.user.findMany()
+  let granted = 0, touched = 0
+  for (const u of users) {
+    if (u.role === 'super_admin') continue
+    const defaults = ROLE_DEFAULTS[u.role]
+    if (!defaults) continue
+    const existing = await orm.userPermission.findMany({
+      where: { userId: u.id },
+      select: { ability: true, canUse: true, canDelegate: true },
+    })
+    const byAbility = new Map(existing.map(r => [r.ability as string, r]))
+    const toCreate: { userId: number; ability: string; canUse: boolean; canDelegate: boolean; grantedById: number | null }[] = []
+    const all = new Set([...defaults.perms, ...defaults.delegatable])
+    for (const ability of all) {
+      const shouldDelegate = defaults.delegatable.includes(ability)
+      const row = byAbility.get(ability)
+      if (!row) {
+        toCreate.push({ userId: u.id, ability, canUse: true, canDelegate: shouldDelegate, grantedById: null })
+      }
+    }
+    if (toCreate.length) {
+      await orm.userPermission.createMany({ data: toCreate, skipDuplicates: true })
+      granted += toCreate.length
+      touched++
+    }
+  }
+  return { granted, users: touched }
 }
 
 // ─── Subordinate listing (for Permission Manager UI) ───────

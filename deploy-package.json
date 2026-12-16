@@ -1,12 +1,13 @@
 {
   "name": "inventory-management",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "private": true,
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
     "migrate": "node scripts/migrate.js",
-    "seed": "node scripts/seed.js"
+    "seed": "node scripts/seed.js",
+    "smoke-test": "node scripts/smoke-test.mjs"
   },
   "engines": {
     "node": ">=18.0.0"

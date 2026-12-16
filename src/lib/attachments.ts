@@ -507,7 +507,7 @@ export const attachments = {
   distinctMetaKeys: async (ctx: AuthContext): Promise<string[]> => {
     const where = attachmentWhere(ctx)
     const rows = await orm.attachmentMeta.findMany({
-      where: { attachment: where },
+      where: { attachment: { is: where } },
       select: { key: true },
       distinct: ['key'],
       orderBy: { key: 'asc' },

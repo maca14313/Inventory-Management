@@ -262,6 +262,78 @@ export async function seedDemoData(): Promise<void> {
   } as any)
   if (switch24) await db.stockOut.addItem(SUPER_CTX, sout2.id, { productId: switch24.id, warehouseId: acmeHQWh1.id, quantity: 2, unit: 'piece', isReturnable: false, returnDeadline: null, notes: 'Office network' })
 
+  // ─── Customers ────────────────────────────────────────────
+  const cust1 = await db.customers.create(SUPER_CTX, {
+    enterpriseId: acme.id, name: "Sarah Miller", phone: "+1-555-3001", email: "sarah.miller@example.com",
+    address: "12 Madison Ave, New York, NY", notes: "Retail regular",
+  } as any)
+  const cust2 = await db.customers.create(SUPER_CTX, {
+    enterpriseId: acme.id, name: "John's Cafe", phone: "+1-555-3002", email: "orders@johnscafe.example.com",
+    address: "88 Parkside Rd, Brooklyn, NY", notes: "Wholesale — buys on credit (15 days)",
+  } as any)
+  await db.customers.create(SUPER_CTX, {
+    enterpriseId: acme.id, name: "Downtown Offices LLC", phone: "+1-555-3003", email: "admin@downtownoffices.example.com",
+    address: "5th Ave, New York, NY", notes: "Corporate account",
+  } as any)
+
+  // ─── Sales (POS) ───────────────────────────────────────
+  // Sale 1 — today, walk-in, cash + card mix, 15% VAT, returns 1 keyboard later
+  const sale1 = await db.sales.create(SUPER_CTX, {
+    warehouseId: acmeHQWh1.id,
+    items: [
+      { productId: laptop!.id, quantity: 1, unitPrice: 1299.99 },
+      { productId: keyboard!.id, quantity: 2, unitPrice: 79.99 },
+    ],
+    discountAmount: 50, taxRate: 15,
+    payments: [
+      { method: 'cash', amount: 1000 },
+      { method: 'card', amount: 621.47 },
+    ],
+    notes: 'Walk-in purchase',
+  } as any)
+  // Return one keyboard from sale 1 (restock + cash refund)
+  const sale1ItemKeyboard = (await orm.saleItem.findMany({ where: { saleId: sale1.id } }))[1]
+  if (sale1ItemKeyboard) {
+    await db.sales.createReturn(SUPER_CTX, sale1.id, {
+      items: [{ saleItemId: sale1ItemKeyboard.id, quantity: 1, restock: true, reason: 'customer_return' }],
+      refundMethod: 'cash', notes: 'Wrong color — refunded cash',
+    } as any)
+  }
+
+  // Sale 2 — 3 days ago, customer Sarah Miller, card, no tax
+  const sale2 = await db.sales.create(SUPER_CTX, {
+    warehouseId: acmeHQWh1.id,
+    items: [{ productId: keyboard!.id, quantity: 5, unitPrice: 74.99, discount: 24.95 }],
+    customerId: cust1.id,
+    payments: [{ method: 'card', amount: 350 }],
+    notes: 'Bulk keyboard purchase',
+  } as any)
+
+  // Sale 3 — 6 days ago, credit sale for John's Cafe: partial payment, outstanding debt
+  const sale3 = await db.sales.create(SUPER_CTX, {
+    warehouseId: acmeHQWh1.id,
+    items: [{ productId: laptop!.id, quantity: 2, unitPrice: 1249.99 }],
+    customerId: cust2.id,
+    taxRate: 15,
+    payments: [{ method: 'bank_transfer', amount: 1000, reference: 'TRF-8841' }],
+    notes: 'Credit sale — 15 days',
+  } as any)
+
+  // Sale 4 — today, mobile money, switch
+  const sale4 = await db.sales.create(SUPER_CTX, {
+    warehouseId: acmeHQWh1.id,
+    items: [{ productId: switch24!.id, quantity: 1, unitPrice: 279.99, discount: 30 }],
+    customerName: 'Walk-in',
+    payments: [{ method: 'mobile_money', amount: 249.99 }],
+  } as any)
+
+  // Backdate sales so reports/charts show a time series
+  const daysAgo = (n: number) => Date.now() - n * 86400000
+  await backdateSale(sale1.id, daysAgo(0))
+  await backdateSale(sale2.id, daysAgo(3))
+  await backdateSale(sale3.id, daysAgo(6))
+  await backdateSale(sale4.id, daysAgo(0))
+
   // ─── Orders (3, mixed) ─────────────────────────────────
   const acmeSupplier1Id = supplierMap.get(`${acme.id}-0`)!
   const acmeSupplier2Id = supplierMap.get(`${acme.id}-1`)!
@@ -293,7 +365,7 @@ export async function seedDemoData(): Promise<void> {
 
   // ─── Audit trail ───────────────────────────────────────
   await orm.auditLog.create({
-    data: { userId: superadmin.id, enterpriseId: null, action: 'seed.run', entity: 'System', entityId: null, details: 'Seed completed — 3 enterprises, 5 branches, 7 warehouses, 12 users, 7 products, 2 stock-in recorders, 2 stock-out recorders, 3 orders' },
+    data: { userId: superadmin.id, enterpriseId: null, action: 'seed.run', entity: 'System', entityId: null, details: 'Seed completed — 3 enterprises, 5 branches, 7 warehouses, 12 users, 7 products, 2 stock-in recorders, 2 stock-out recorders, 3 customers, 4 sales (1 with a return, 1 credit sale), 3 orders' },
   })
 
   const counts = {
@@ -303,13 +375,34 @@ export async function seedDemoData(): Promise<void> {
     users: await orm.user.count(),
     products: await orm.product.count(),
     lots: await orm.lot.count(),
+    customers: await orm.customer.count(),
+    sales: await orm.sale.count(),
   }
   console.log('[seed] complete:', JSON.stringify(counts))
+}
+
+/** Move a seeded sale (and its rows) to a different timestamp so reports show
+ *  a realistic time series. Only used by the demo seed. */
+async function backdateSale(saleId: number, ts: number): Promise<void> {
+  await orm.sale.update({ where: { id: saleId }, data: { createdAt: ts, updatedAt: ts } })
+  const items = await orm.saleItem.findMany({ where: { saleId } })
+  for (const it of items) {
+    await orm.saleItem.update({ where: { id: it.id }, data: { createdAt: ts, updatedAt: ts } })
+  }
+  const payments = await orm.salePayment.findMany({ where: { saleId } })
+  for (const p of payments) {
+    await orm.salePayment.update({ where: { id: p.id }, data: { paidAt: ts, createdAt: ts, updatedAt: ts } })
+  }
+  const returns = await orm.saleReturn.findMany({ where: { saleId } })
+  for (const r of returns) {
+    await orm.saleReturn.update({ where: { id: r.id }, data: { returnedAt: ts + 3600000, createdAt: ts + 3600000, updatedAt: ts + 3600000 } })
+  }
 }
 
 /** Wipe all data (order matters — children first). Kept as a helper for reset flows. */
 async function wipeDatabase(): Promise<void> {
   const tables = [
+    'SaleReturn', 'SalePayment', 'SaleItem', 'Sale', 'Customer',
     'AuditLog', 'NonReturnable', 'NonReturnableRecorder', 'Return', 'ReturnRecorder',
     'StockOutItem', 'StockOutRecorder', 'StockInItem', 'StockInRecorder',
     'OrderItem', 'Order', 'Stock', 'Lot', 'AttachmentMeta', 'Attachment',

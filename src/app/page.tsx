@@ -28,6 +28,7 @@ import {
   Paperclip, Download, Upload, Image as ImageIcon, File as FileIcon, FileImage,
   Table as TableIcon, Presentation, Video, Music, Archive, Code, Files, Tags,
   ShieldCheck, KeyRound, SlidersHorizontal, UserCog, UserRound,
+  ShoppingBag, Contact, BarChart3,
 } from 'lucide-react'
 import {
   BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid,
@@ -45,6 +46,8 @@ import {
 import { useAuthStore } from '@/lib/auth-store'
 import { apiFetch } from '@/lib/api'
 import { MEASUREMENTS } from '@/lib/constants'
+import { FullModal } from '@/components/ims-shared'
+import SalesSection from '@/components/sales-views'
 
 const BASE = process.env.NEXT_PUBLIC_BASE_PATH || ''
 const SORTED_MEASUREMENTS = [...MEASUREMENTS].sort((a, b) => a.localeCompare(b))
@@ -52,7 +55,7 @@ const SORTED_MEASUREMENTS = [...MEASUREMENTS].sort((a, b) => a.localeCompare(b))
 const ICONS: Record<string, React.ComponentType<any>> = {
   LayoutDashboard, Package, Warehouse: WHIcon, Users, ShoppingCart, Tag, ClipboardCheck,
   Box, Truck, Building2, GitBranch, Shield, ShieldCheck, Globe, ArrowUpFromLine, ArrowDownToLine, Layers, RotateCcw,
-  Paperclip,
+  Paperclip, ShoppingBag, Contact, BarChart3,
 }
 
 const PIE_COLORS = ['#10b981','#3b82f6','#f59e0b','#ef4444','#8b5cf6','#ec4899','#14b8a6','#f97316']
@@ -615,6 +618,35 @@ export default function IMSApp() {
   const auth = useAuthStore()
   const { theme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
+  // ─── Session rehydration (#2.0 fix) ─────────────────────────
+  // The 7-day `ims-session` cookie survives a page refresh, but the zustand
+  // store is in-memory only — so a refresh used to land on Sign In. On mount
+  // we ask GET /api/auth (cookie-based) to rehydrate the store; while that
+  // check is in flight we show a splash instead of flashing the login screen.
+  const [booting, setBooting] = useState(true)
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const res = await fetch(`${BASE}/api/auth`)
+        if (res.ok) {
+          const user = await res.json()
+          if (user && user.id && !cancelled) {
+            auth.login(user)
+            try {
+              const pres = await fetch(`${BASE}/api/permissions`, { headers: { 'Content-Type': 'application/json', ...useAuthStore.getState().getAuthHeaders() } })
+              if (pres.ok) {
+                const pdata = await pres.json()
+                auth.setPermissions(pdata.permissions || [], pdata.delegatable || [])
+              }
+            } catch (e) { console.error('Failed to rehydrate permissions:', e) }
+          }
+        }
+      } catch { /* offline — stay logged out */ }
+      finally { if (!cancelled) setBooting(false) }
+    })()
+    return () => { cancelled = true }
+  }, [])
   const [locale, setLocale] = useState<Locale>('en')
   const [page, setPage] = useState('dashboard')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -722,8 +754,22 @@ export default function IMSApp() {
   const [lotsData, setLotsData] = useState<Lot[]>([])
   const [lotsDialog, setLotsDialog] = useState<{ open: boolean; productId: number; warehouseId: number; productName: string }>({ open: false, productId: 0, warehouseId: 0, productName: '' })
   const [lotsPage, setLotsPage] = useState(1)
+  const [lotsSearch, setLotsSearch] = useState('')
   const [lotsLoading, setLotsLoading] = useState(false)
+  const [lotsOnlyOpen, setLotsOnlyOpen] = useState(false)
   const LOTS_PER_PAGE = 8
+  // Lots dialog filter (search + open-only) — #2.2: every list modal has filters
+  const filteredLots = useMemo(() => {
+    const q = lotsSearch.trim().toLowerCase()
+    return lotsData.filter(l => {
+      if (lotsOnlyOpen && !(l.remainingQty > 0 && !l.closedAt)) return false
+      if (q) {
+        const hay = `${l.lotNumber} ${l.supplierName || ''} ${l.source} ${l.notes || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
+  }, [lotsData, lotsSearch, lotsOnlyOpen])
 
   // Products Tab 2: multi-item register rows
   const [registerRows, setRegisterRows] = useState<{ name: string; sku: string; categoryId: number | null; conditionId: number | null; unit: string; price: number; cost: number; reorderLevel: number; quantity: number; costPerUnit: number; supplierName: string; notes: string }[]>([])
@@ -1575,12 +1621,25 @@ export default function IMSApp() {
     { key: 'returns', label: 'Returns', icon: 'RotateCcw', href: '/returns', permission: 'stock:view' as Permission },
     { key: 'attachments', label: 'Attachments', icon: 'Paperclip', href: '/attachments', permission: 'stock:view' as Permission },
     { key: 'features', label: 'Features', icon: 'ToggleLeft', href: '/features', permission: 'enterprises:set_features' as Permission },
+    { key: 'sales', label: 'Sales', icon: 'ShoppingBag', href: '/sales', permission: 'sales:view' as Permission },
+    { key: 'customers', label: 'Customers', icon: 'Contact', href: '/customers', permission: 'customers:view' as Permission },
+    { key: 'reports', label: 'Reports', icon: 'BarChart3', href: '/reports', permission: 'reports:view' as Permission },
   ]).filter((v, i, a) => a.findIndex(x => x.key === v.key) === i)
 
   // ─── LOGIN ──────────────────────────────────────────────
   if (!auth.isLoggedIn) {
     const dir = locales.find(l => l.code === locale)?.dir || 'ltr'
     if (!mounted) return <div suppressHydrationWarning className="min-h-screen bg-background" />
+    // While the cookie-based session check runs, show a splash instead of
+    // flashing the Sign In screen (refresh no longer logs you out — #2.0).
+    if (booting) {
+      return (
+        <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-3" suppressHydrationWarning>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center shadow-lg"><Loader2 className="w-5 h-5 text-white animate-spin" /></div>
+          <span className="text-xs text-muted-foreground">Restoring your session…</span>
+        </div>
+      )
+    }
     return (
       <div dir={dir} suppressHydrationWarning className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-indigo-50 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900 flex items-center justify-center p-4">
         <Card className="w-full max-w-md shadow-2xl border-0">
@@ -3919,6 +3978,11 @@ export default function IMSApp() {
       </div>
     )
 
+    // ─── Sales / POS / Customers / Reports (self-contained section) ────
+    if (page === 'sales') return <SalesSection view="sales" />
+    if (page === 'customers') return <SalesSection view="customers" />
+    if (page === 'reports') return <SalesSection view="reports" />
+
     return null
   }
 
@@ -3998,8 +4062,8 @@ export default function IMSApp() {
               // - "Inventory" group: products, stock, stockIn, stockOut, returns
               // - Bottom "More" group: categories, orders, suppliers, audit, features
               const ORG_KEYS = new Set(['enterprises', 'branches', 'warehouses', 'users'])
-              const INV_KEYS = new Set(['products', 'stock', 'stockIn', 'stockOut', 'returns'])
-              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'audit', 'features', 'attachments', 'permissions'])
+              const INV_KEYS = new Set(['products', 'stock', 'sales', 'stockIn', 'stockOut', 'returns'])
+              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'customers', 'reports', 'audit', 'features', 'attachments', 'permissions'])
               const present = new Set(navItems.map(n => n.key))
               const top = navItems.filter(n => n.key === 'dashboard')
               const org = navItems.filter(n => ORG_KEYS.has(n.key))
@@ -4038,7 +4102,7 @@ export default function IMSApp() {
             </button>
             <div className="flex gap-1 justify-center">{locales.map(l => (
               <button key={l.code} onClick={() => setLocale(l.code)} className={`px-2 py-1 rounded-lg text-[10px] font-medium transition ${locale === l.code ? 'bg-blue-600 text-white' : 'bg-muted/50 text-muted-foreground hover:bg-muted'}`}>{l.code.toUpperCase()}</button>))}</div>
-            <button onClick={() => { auth.logout(); setPage('dashboard') }} className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-muted-foreground hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10 dark:hover:text-red-400 transition"><LogOut className="w-4 h-4" />{t(locale, 'logout')}</button></div>
+            <button onClick={() => { fetch(`${BASE}/api/auth`, { method: 'DELETE' }).catch(() => {}); auth.logout(); setPage('dashboard') }} className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-muted-foreground hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-500/10 dark:hover:text-red-400 transition"><LogOut className="w-4 h-4" />{t(locale, 'logout')}</button></div>
         </aside>
 
         {/* Main */}
@@ -4542,15 +4606,22 @@ export default function IMSApp() {
         </Dialog>
 
         {/* ─── LOTS DIALOG (Change 2: View Lots for a product×warehouse) ─── */}
-        <Dialog open={lotsDialog.open} onOpenChange={o => setLotsDialog(s => ({ ...s, open: o }))}>
-          <DialogContent className="max-w-2xl w-[95vw]">
-            <DialogHeader><DialogTitle className="text-base font-bold flex items-center gap-1.5"><Layers className="w-4 h-4 text-violet-500" />Lots for {lotsDialog.productName}</DialogTitle></DialogHeader>
-            <div className="max-h-[60vh] overflow-y-auto pr-1">
-              {lotsLoading ? <div className="flex items-center justify-center py-8"><Loader2 className="w-5 h-5 animate-spin text-violet-500" /></div> : lotsData.length === 0 ? <div className="text-center text-sm text-muted-foreground py-8">No lots found for this product in this warehouse.</div> : (
+        <FullModal open={lotsDialog.open} onOpenChange={o => { setLotsDialog(s => ({ ...s, open: o })); if (!o) { setLotsSearch(''); setLotsPage(1) } }}
+          title={<span className="flex items-center gap-1.5 text-base font-bold"><Layers className="w-4 h-4 text-violet-500" />Lots for {lotsDialog.productName}</span>}
+          description={`FIFO lot history · ${lotsData.length} lot(s) · purchase cost recorded at stock-in`}
+          toolbar={
+            <>
+              <div className="relative w-56"><Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={lotsSearch} onChange={e => { setLotsSearch(e.target.value); setLotsPage(1) }} placeholder="Search lot number / supplier / source…" className="h-8 text-xs pl-6" /></div>
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground pb-2"><Switch checked={lotsOnlyOpen} onCheckedChange={setLotsOnlyOpen} />Open lots only</label>
+            </>
+          }
+          footer={<Pager page={lotsPage} totalPages={Math.ceil(filteredLots.length / LOTS_PER_PAGE) || 1} onPageChange={setLotsPage} total={filteredLots.length} />}>
+            <div className="pr-1">
+              {lotsLoading ? <div className="flex items-center justify-center py-8"><Loader2 className="w-5 h-5 animate-spin text-violet-500" /></div> : filteredLots.length === 0 ? <div className="text-center text-sm text-muted-foreground py-8">No lots match.</div> : (
                 <>
                 {/* Mobile: stacked cards */}
                 <div className="sm:hidden space-y-2">
-                  {lotsData.slice((lotsPage - 1) * LOTS_PER_PAGE, lotsPage * LOTS_PER_PAGE).map(l => { const lcond = conditions.find(c => c.id === l.conditionId)
+                  {filteredLots.slice((lotsPage - 1) * LOTS_PER_PAGE, lotsPage * LOTS_PER_PAGE).map(l => { const lcond = conditions.find(c => c.id === l.conditionId)
                     return (
                     <Card key={l.id} className="border-violet-100 dark:border-violet-500/20"><CardContent className="p-2.5 space-y-1.5">
                       <div className="flex items-center justify-between gap-2"><span className="text-[11px] font-mono font-semibold truncate">{l.lotNumber}</span><div className="flex items-center gap-1 shrink-0">{lcond && <Badge className="bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-400 border-0 text-[9px]">{lcond.name}</Badge>}{l.status === 'open' ? <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px] shrink-0">Open</Badge> : <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px] shrink-0">Closed</Badge>}</div></div>
@@ -4579,7 +4650,7 @@ export default function IMSApp() {
                     <TableHead className="h-7 text-[10px] text-center">Status</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
-                    {lotsData.slice((lotsPage - 1) * LOTS_PER_PAGE, lotsPage * LOTS_PER_PAGE).map(l => { const lcond = conditions.find(c => c.id === l.conditionId)
+                    {filteredLots.slice((lotsPage - 1) * LOTS_PER_PAGE, lotsPage * LOTS_PER_PAGE).map(l => { const lcond = conditions.find(c => c.id === l.conditionId)
                       return (
                       <TableRow key={l.id}>
                         <TableCell className="py-1.5 text-[11px] font-mono">{l.lotNumber}</TableCell>
@@ -4597,10 +4668,7 @@ export default function IMSApp() {
                 </>
               )}
             </div>
-            {lotsData.length > LOTS_PER_PAGE && <Pager page={lotsPage} totalPages={Math.ceil(lotsData.length / LOTS_PER_PAGE)} onPageChange={setLotsPage} />}
-            <DialogFooter><Button variant="ghost" onClick={() => setLotsDialog(s => ({ ...s, open: false }))} className="text-muted-foreground">{t(locale, 'cancel')}</Button></DialogFooter>
-          </DialogContent>
-        </Dialog>
+        </FullModal>
 
         {/* ─── RETURNS: single-item return dialog ─── */}
         <Dialog open={returnDlg.open} onOpenChange={o => setReturnDlg(s => ({ ...s, open: o }))}>
@@ -4659,13 +4727,20 @@ export default function IMSApp() {
         </Dialog>
 
         {/* ─── RETURNS: source-record dialog (shows the StockOutRecorder + return history) ─── */}
-        <Dialog open={returnSourceDlg.open} onOpenChange={o => setReturnSourceDlg(s => ({ ...s, open: o }))}>
-          <DialogContent className="max-w-2xl w-[95vw]">
-            <DialogHeader><DialogTitle className="text-base font-bold flex items-center gap-1.5"><Eye className="w-4 h-4 text-violet-500" />Source Record</DialogTitle></DialogHeader>
+        <FullModal open={returnSourceDlg.open} onOpenChange={o => setReturnSourceDlg(s => ({ ...s, open: o }))}
+          title={<span className="flex items-center gap-1.5 text-base font-bold"><Eye className="w-4 h-4 text-violet-500" />Source Record</span>}
+          description="The stock-out record this item came from — items, quantities, and the full return / non-return history."
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button variant="ghost" onClick={() => setReturnSourceDlg(s => ({ ...s, open: false }))} className="text-muted-foreground">Close</Button>
+              {returnSourceDlg.item && returnSourceDlg.item.isReturnable && returnSourceDlg.item.remainingQty > 0 && <Button onClick={() => { const it: ReturnableItem | null = returnSourceDlg.item; if (!it) return; setReturnSourceDlg(s => ({ ...s, open: false })); openNonRetDlg(it); }} className="bg-gradient-to-r from-rose-600 to-red-600 text-white"><Ban className="w-4 h-4 mr-1.5" />Mark Non-Returnable</Button>}
+              {returnSourceDlg.item && <Button onClick={() => { const it: ReturnableItem | null = returnSourceDlg.item; if (!it) return; setReturnSourceDlg(s => ({ ...s, open: false })); openReturnDlg(it); }} className="bg-gradient-to-r from-violet-600 to-purple-600 text-white"><RotateCcw className="w-4 h-4 mr-1.5" />Return This Item</Button>}
+            </div>
+          }>
             {returnSourceDlg.loading ? (
               <div className="flex items-center justify-center py-8"><Loader2 className="w-5 h-5 animate-spin text-violet-500" /><span className="ml-2 text-sm text-muted-foreground">Loading source record...</span></div>
             ) : returnSourceDlg.item && (() => { const it = returnSourceDlg.item; const wh = warehouses.find(w => w.id === it.warehouseId); const rec = it.recorder
-              return (<div className="space-y-2.5 max-h-[65vh] overflow-y-auto pr-1">
+              return (<div className="space-y-2.5">
                 {/* Item summary */}
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-1">
                   <div className="text-sm font-semibold flex items-center gap-1.5 flex-wrap">{it.product?.name}{(() => { const c = conditions.find(x => x.id === it.conditionId); return c ? <Badge className="bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-400 border-0 text-[9px] h-4">{c.name}</Badge> : null })()}</div>
@@ -4737,21 +4812,21 @@ export default function IMSApp() {
                 </div>
               </div>)
             })()}
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setReturnSourceDlg(s => ({ ...s, open: false }))} className="text-muted-foreground">Close</Button>
-              {returnSourceDlg.item && returnSourceDlg.item.isReturnable && returnSourceDlg.item.remainingQty > 0 && <Button onClick={() => { const it: ReturnableItem | null = returnSourceDlg.item; if (!it) return; setReturnSourceDlg(s => ({ ...s, open: false })); openNonRetDlg(it); }} className="bg-gradient-to-r from-rose-600 to-red-600 text-white"><Ban className="w-4 h-4 mr-1.5" />Mark Non-Returnable</Button>}
-              {returnSourceDlg.item && <Button onClick={() => { const it: ReturnableItem | null = returnSourceDlg.item; if (!it) return; setReturnSourceDlg(s => ({ ...s, open: false })); openReturnDlg(it); }} className="bg-gradient-to-r from-violet-600 to-purple-600 text-white"><RotateCcw className="w-4 h-4 mr-1.5" />Return This Item</Button>}
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        </FullModal>
 
         {/* ─── RETURNS: group-return dialog (mirrors Stock-In recorder creation) ─── */}
-        <Dialog open={groupReturnDlg.open} onOpenChange={o => setGroupReturnDlg(s => ({ ...s, open: o }))}>
-          <DialogContent className="max-w-2xl w-[95vw]">
-            <DialogHeader><DialogTitle className="text-base font-bold flex items-center gap-1.5"><Users className="w-4 h-4 text-violet-500" />{groupReturnDlg.mode === 'new' ? 'New Group Return Record' : `Group Return: ${groupReturnDlg.personKey}`}</DialogTitle>
-              <p className="text-[11px] text-muted-foreground font-normal">{groupReturnDlg.mode === 'new' ? 'Create a brand-new return record (like Stock-In "New Receipt"): enter the returning party, add items from any stock-out, then submit — this creates a RET- record that restocks inventory.' : 'Review the supplier/person, confirm the restock warehouse, then set the return quantity per item. Submitting creates a new RET- return record.'}</p>
-            </DialogHeader>
-            <div className="space-y-2.5 max-h-[62vh] overflow-y-auto pr-1">
+        <FullModal open={groupReturnDlg.open} onOpenChange={o => setGroupReturnDlg(s => ({ ...s, open: o }))}
+          title={<span className="flex items-center gap-1.5 text-base font-bold"><Users className="w-4 h-4 text-violet-500" />{groupReturnDlg.mode === 'new' ? 'New Group Return Record' : `Group Return: ${groupReturnDlg.personKey}`}</span>}
+          description={groupReturnDlg.mode === 'new' ? 'Create a brand-new return record (like Stock-In "New Receipt"): enter the returning party, add items from any stock-out, then submit — this creates a RET- record that restocks inventory.' : 'Review the supplier/person, confirm the restock warehouse, then set the return quantity per item. Submitting creates a new RET- return record.'}
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button variant="ghost" onClick={() => setGroupReturnDlg(s => ({ ...s, open: false }))} className="text-muted-foreground" disabled={groupReturnDlg.submitting}>{t(locale, 'cancel')}</Button>
+              <Button onClick={submitGroupReturn} disabled={groupReturnDlg.submitting || groupReturnDlg.items.filter(i => (groupReturnDlg.mode === 'new' || i.selected) && i.qty > 0).length === 0 || (groupReturnDlg.mode === 'new' && !groupReturnDlg.personName.trim())} className="bg-gradient-to-r from-violet-600 to-purple-600 text-white">
+                {groupReturnDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <RotateCcw className="w-4 h-4 mr-1.5" />}Create Return Record
+              </Button>
+            </div>
+          }>
+            <div className="space-y-2.5">
               {/* ── Supplier / Person header (editable, mirrors Stock-In recorder) ── */}
               <div className="bg-violet-50/60 dark:bg-violet-500/5 rounded-lg p-2.5 space-y-2 border border-violet-100 dark:border-violet-500/20">
                 <SectionHeader icon={Truck}>Supplier / Person (returning party)</SectionHeader>
@@ -5004,14 +5079,7 @@ export default function IMSApp() {
                 {groupReturnDlg.items.filter(i => (groupReturnDlg.mode === 'new' || i.selected) && i.qty > 0).length} item(s) selected · Total qty to return: {groupReturnDlg.items.filter(i => (groupReturnDlg.mode === 'new' || i.selected) && i.qty > 0).reduce((s, i) => s + i.qty, 0)}
               </div>
             </div>
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setGroupReturnDlg(s => ({ ...s, open: false }))} className="text-muted-foreground" disabled={groupReturnDlg.submitting}>{t(locale, 'cancel')}</Button>
-              <Button onClick={submitGroupReturn} disabled={groupReturnDlg.submitting || groupReturnDlg.items.filter(i => (groupReturnDlg.mode === 'new' || i.selected) && i.qty > 0).length === 0 || (groupReturnDlg.mode === 'new' && !groupReturnDlg.personName.trim())} className="bg-gradient-to-r from-violet-600 to-purple-600 text-white">
-                {groupReturnDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <RotateCcw className="w-4 h-4 mr-1.5" />}Create Return Record
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        </FullModal>
 
         {/* ─── NON-RETURNABLES: single-item "mark as non-returnable" dialog (mirrors returnDlg) ─── */}
         <Dialog open={nonRetDlg.open} onOpenChange={o => setNonRetDlg(s => ({ ...s, open: o }))}>
@@ -5086,12 +5154,18 @@ export default function IMSApp() {
         </Dialog>
 
         {/* ─── NON-RETURNABLES: group dialog (mirrors groupReturnDlg, with per-item reason dropdown) ─── */}
-        <Dialog open={groupNonRetDlg.open} onOpenChange={o => setGroupNonRetDlg(s => ({ ...s, open: o }))}>
-          <DialogContent className="max-w-2xl w-[95vw]">
-            <DialogHeader><DialogTitle className="text-base font-bold flex items-center gap-1.5"><Users className="w-4 h-4 text-rose-500" />{groupNonRetDlg.mode === 'new' ? 'New Group Non-Returnable Record' : `Group Non-Returnable: ${groupNonRetDlg.personKey}`}</DialogTitle>
-              <p className="text-[11px] text-muted-foreground font-normal">{groupNonRetDlg.mode === 'new' ? 'Create a brand-new non-returnable record (NR-YYYY-NNNN): enter the inspector/party, add flagged items from any stock-out, choose a reason per item, then submit. This records the decision without restocking inventory.' : 'Review the person, confirm the restock warehouse, then set the quantity + reason per item. Submitting creates a new NR- non-returnable record.'}</p>
-            </DialogHeader>
-            <div className="space-y-2.5 max-h-[62vh] overflow-y-auto pr-1">
+        <FullModal open={groupNonRetDlg.open} onOpenChange={o => setGroupNonRetDlg(s => ({ ...s, open: o }))}
+          title={<span className="flex items-center gap-1.5 text-base font-bold"><Users className="w-4 h-4 text-rose-500" />{groupNonRetDlg.mode === 'new' ? 'New Group Non-Returnable Record' : `Group Non-Returnable: ${groupNonRetDlg.personKey}`}</span>}
+          description={groupNonRetDlg.mode === 'new' ? 'Create a brand-new non-returnable record (NR-YYYY-NNNN): enter the inspector/party, add flagged items from any stock-out, choose a reason per item, then submit. This records the decision without restocking inventory.' : 'Review the person, confirm the restock warehouse, then set the quantity + reason per item. Submitting creates a new NR- non-returnable record.'}
+          footer={
+            <div className="flex items-center justify-end gap-2">
+              <Button variant="ghost" onClick={() => setGroupNonRetDlg(s => ({ ...s, open: false }))} className="text-muted-foreground" disabled={groupNonRetDlg.submitting}>{t(locale, 'cancel')}</Button>
+              <Button onClick={submitGroupNonReturnable} disabled={groupNonRetDlg.submitting || groupNonRetDlg.items.filter(i => (groupNonRetDlg.mode === 'new' || i.selected) && i.qty > 0 && i.reason).length === 0 || (groupNonRetDlg.mode === 'new' && !groupNonRetDlg.personName.trim())} className="bg-gradient-to-r from-rose-600 to-red-600 text-white">
+                {groupNonRetDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Ban className="w-4 h-4 mr-1.5" />}Create Non-Returnable Record
+              </Button>
+            </div>
+          }>
+            <div className="space-y-2.5">
               {/* ── Person header (editable) ── */}
               <div className="bg-rose-50/60 dark:bg-rose-500/5 rounded-lg p-2.5 space-y-2 border border-rose-100 dark:border-rose-500/20">
                 <SectionHeader icon={Truck}>Inspector / Party (making the decision)</SectionHeader>
@@ -5336,14 +5410,7 @@ export default function IMSApp() {
                 {groupNonRetDlg.items.filter(i => (groupNonRetDlg.mode === 'new' || i.selected) && i.qty > 0 && i.reason).length} item(s) ready · Total qty to mark: {groupNonRetDlg.items.filter(i => (groupNonRetDlg.mode === 'new' || i.selected) && i.qty > 0 && i.reason).reduce((s, i) => s + i.qty, 0)}{groupNonRetDlg.items.some(i => (groupNonRetDlg.mode === 'new' || i.selected) && i.qty > 0 && !i.reason) && <span className="ml-2 text-amber-600">· some items missing a reason</span>}
               </div>
             </div>
-            <DialogFooter>
-              <Button variant="ghost" onClick={() => setGroupNonRetDlg(s => ({ ...s, open: false }))} className="text-muted-foreground" disabled={groupNonRetDlg.submitting}>{t(locale, 'cancel')}</Button>
-              <Button onClick={submitGroupNonReturnable} disabled={groupNonRetDlg.submitting || groupNonRetDlg.items.filter(i => (groupNonRetDlg.mode === 'new' || i.selected) && i.qty > 0 && i.reason).length === 0 || (groupNonRetDlg.mode === 'new' && !groupNonRetDlg.personName.trim())} className="bg-gradient-to-r from-rose-600 to-red-600 text-white">
-                {groupNonRetDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : <Ban className="w-4 h-4 mr-1.5" />}Create Non-Returnable Record
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        </FullModal>
 
         {/* ─── ATTACHMENT UPLOAD DIALOG ─── */}
         <Dialog open={attUpload.open} onOpenChange={o => setAttUpload(s => ({ ...s, open: o }))}>
@@ -5913,18 +5980,14 @@ export default function IMSApp() {
         </Dialog>
 
         {/* ─── PERMISSION EDITOR DIALOG for subordinates (Task 6) ─── */}
-        <Dialog open={permEditDlg.open} onOpenChange={o => setPermEditDlg(s => ({ ...s, open: o }))}>
-          <DialogContent className="max-w-3xl w-[95vw]">
-            <DialogHeader>
-              <DialogTitle className="text-base font-bold flex items-center gap-1.5"><ShieldCheck className="w-4 h-4 text-blue-500" /> Edit Permissions — {permEditDlg.target?.fullName}</DialogTitle>
-              <DialogDescription className="text-xs">@{permEditDlg.target?.username} · {(permEditDlg.target?.role || '').replace('_', ' ')} · {permEditDlg.target?.permCount} perms / {permEditDlg.target?.delegateCount} delegatable</DialogDescription>
-            </DialogHeader>
-            <div className="space-y-3 max-h-[65vh] overflow-y-auto pr-1">
+        <FullModal open={permEditDlg.open} onOpenChange={o => setPermEditDlg(s => ({ ...s, open: o }))}
+          title={<span className="flex items-center gap-1.5 text-base font-bold"><ShieldCheck className="w-4 h-4 text-blue-500" /> Edit Permissions — {permEditDlg.target?.fullName}</span>}
+          description={`@${permEditDlg.target?.username} · ${(permEditDlg.target?.role || '').replace('_', ' ')} · ${permEditDlg.target?.permCount} perms / ${permEditDlg.target?.delegateCount} delegatable`}
+          footer={<div className="flex items-center justify-end"><Button variant="ghost" onClick={() => setPermEditDlg(s => ({ ...s, open: false }))} className="text-muted-foreground">Close</Button></div>}>
+            <div className="space-y-3">
 {!permData ? <div className="flex items-center justify-center py-8"><Loader2 className="w-5 h-5 animate-spin text-blue-500" /></div> : (permData.groups || []).map(renderPermGroup)}
             </div>
-            <DialogFooter><Button variant="ghost" onClick={() => setPermEditDlg(s => ({ ...s, open: false }))} className="text-muted-foreground">Close</Button></DialogFooter>
-          </DialogContent>
-        </Dialog>
+        </FullModal>
 
         {/* ─── AI ASSISTANT WIDGET (Task 1: floating chat) ─── */}
         {!aiChat.open ? (

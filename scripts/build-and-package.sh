@@ -62,6 +62,7 @@ cp -a migrations          "$STAGE_DIR/migrations"      # idempotent schema (§5.
 mkdir -p "$STAGE_DIR/scripts"
 cp scripts/migrate.js     "$STAGE_DIR/scripts/"        # manual migration CLI
 cp scripts/seed.js        "$STAGE_DIR/scripts/"         # factory-reset CLI
+cp scripts/smoke-test.mjs "$STAGE_DIR/scripts/"         # post-deploy API smoke test (all endpoints × all roles)
 
 # compiled output, minus build caches:
 mkdir -p "$STAGE_DIR/.next"

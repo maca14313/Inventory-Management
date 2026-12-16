@@ -137,6 +137,13 @@ export function getPool(): Pool {
     queueLimit: 0,
     enableKeepAlive: true,
     idleTimeout: 60000, // 60s — no cold reconnects (§16)
+    // MySQL 8/9 hosts that authenticate with caching_sha2_password over a
+    // non-TLS connection require the server's RSA public key. Opt-in only
+    // (MYSQL_ALLOW_PUBLIC_KEY=true) — cPanel MariaDB/MySQL5.7-style hosts
+    // with mysql_native_password never need it, so the default stays off.
+    ...(String(process.env.MYSQL_ALLOW_PUBLIC_KEY || '').toLowerCase() === 'true'
+      ? { allowPublicKeyRetrieval: true }
+      : {}),
     // §17 SQL-injection safety:
     multipleStatements: false,
     // SUM()/AVG() over INT/BIGINT come back as DECIMAL — return real numbers.
@@ -545,6 +552,75 @@ export const MODELS: Record<string, ModelDef> = {
     },
     relations: { attachment: { kind: 'toOne', fk: 'attachmentId', relatedModel: 'Attachment' } },
   },
+  Customer: {
+    fields: {
+      id: { type: 'int' }, enterpriseId: { type: 'int' }, name: { type: 'string' },
+      phone: STR, email: STR, address: STR, notes: STR,
+      isActive: { type: 'bool', default: true }, createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      enterprise: { kind: 'toOne', fk: 'enterpriseId', relatedModel: 'Enterprise' },
+      sales: { kind: 'ToMany', relatedModel: 'Sale', relatedFk: 'customerId' },
+    },
+  },
+  Sale: {
+    fields: {
+      id: { type: 'int' }, enterpriseId: { type: 'int' }, warehouseId: { type: 'int' },
+      saleCode: { type: 'string' }, cashierId: INTN, customerId: INTN, customerName: STR,
+      subtotal: FLT, discountAmount: FLT, taxRate: FLT, taxAmount: FLT, total: FLT,
+      amountPaid: FLT, balanceDue: FLT, refundedAmount: FLT,
+      status: { type: 'string', default: 'completed' }, notes: STR,
+      voidedAt: DTN, createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      enterprise: { kind: 'toOne', fk: 'enterpriseId', relatedModel: 'Enterprise' },
+      warehouse: { kind: 'toOne', fk: 'warehouseId', relatedModel: 'Warehouse' },
+      cashier: { kind: 'toOne', fk: 'cashierId', relatedModel: 'User' },
+      customer: { kind: 'toOne', fk: 'customerId', relatedModel: 'Customer' },
+      items: { kind: 'ToMany', relatedModel: 'SaleItem', relatedFk: 'saleId' },
+      payments: { kind: 'ToMany', relatedModel: 'SalePayment', relatedFk: 'saleId' },
+      returns: { kind: 'ToMany', relatedModel: 'SaleReturn', relatedFk: 'saleId' },
+    },
+  },
+  SaleItem: {
+    fields: {
+      id: { type: 'int' }, saleId: { type: 'int' }, productId: { type: 'int' },
+      warehouseId: { type: 'int' }, quantity: { type: 'int' },
+      unit: { type: 'string', default: 'piece' }, unitPrice: FLT,
+      unitCost: FLT, discount: FLT, lineTotal: FLT, notes: STR,
+      createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      sale: { kind: 'toOne', fk: 'saleId', relatedModel: 'Sale' },
+      product: { kind: 'toOne', fk: 'productId', relatedModel: 'Product' },
+      warehouse: { kind: 'toOne', fk: 'warehouseId', relatedModel: 'Warehouse' },
+      returns: { kind: 'ToMany', relatedModel: 'SaleReturn', relatedFk: 'saleItemId' },
+    },
+  },
+  SalePayment: {
+    fields: {
+      id: { type: 'int' }, saleId: { type: 'int' }, method: { type: 'string', default: 'cash' },
+      amount: FLT, reference: STRN, receivedById: INTN, paidAt: DT,
+      createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      sale: { kind: 'toOne', fk: 'saleId', relatedModel: 'Sale' },
+      receivedBy: { kind: 'toOne', fk: 'receivedById', relatedModel: 'User' },
+    },
+  },
+  SaleReturn: {
+    fields: {
+      id: { type: 'int' }, saleId: { type: 'int' }, saleItemId: { type: 'int' },
+      quantity: { type: 'int' }, unitPrice: FLT, refundAmount: FLT,
+      restock: BOOL, reason: STR, refundMethod: { type: 'string', default: 'cash' },
+      appliedToBalance: FLT, notes: STR, returnedAt: DT,
+      createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      sale: { kind: 'toOne', fk: 'saleId', relatedModel: 'Sale' },
+      saleItem: { kind: 'toOne', fk: 'saleItemId', relatedModel: 'SaleItem' },
+    },
+  },
 }
 
 // ─── Migrations (idempotent, additive-only — deployment-guide §5.5) ─────────
@@ -638,7 +714,7 @@ export async function schemaReady(): Promise<boolean> {
   const row = await get<{ c: number }>(
     "SELECT COUNT(*) AS c FROM information_schema.tables " +
     "WHERE table_schema = DATABASE() AND table_name IN " +
-    "('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment')"
+    "('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment','Customer','Sale')"
   )
-  return Number(row?.c ?? 0) === 6
+  return Number(row?.c ?? 0) === 8
 }

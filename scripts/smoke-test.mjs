@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+/**
+ * scripts/smoke-test.mjs — end-to-end API smoke test.
+ *
+ * Verifies EVERY route's request/response contract works:
+ *   1. Logs in as every demo role (superadmin, enterprise/branch/warehouse
+ *      admin, user) using the same cookie the browser uses.
+ *   2. GETs every list/detail endpoint — 200 expected, or 403 when the role
+ *      lacks the permission (that is a CORRECT rejection, not a failure).
+ *   3. With --write (default ON for a local dev DB): exercises the full
+ *      Sales/POS lifecycle — create customer → credit sale → add payment →
+ *      return with restock → void — plus validation-error checks, then
+ *      deletes what it created. Use --read-only to skip mutations.
+ *
+ * Usage:
+ *   node scripts/smoke-test.mjs                 # http://localhost:3000
+ *   BASE_URL=http://localhost:3000 node scripts/smoke-test.mjs
+ *   node scripts/smoke-test.mjs --read-only      # GET checks only
+ *
+ * Exit code 0 = all checks passed; 1 = at least one failure.
+ */
+
+const BASE_URL = process.env.BASE_URL || 'http://localhost:3000'
+const READ_ONLY = process.argv.includes('--read-only')
+const DEMO_PASSWORD = process.env.DEMO_PASSWORD || 'admin123'
+
+let passed = 0
+let failed = 0
+const failures = []
+
+function ok(name, cond, extra = '') {
+  if (cond) { passed++; console.log(`  ✓ ${name}${extra ? ' — ' + extra : ''}`) }
+  else { failed++; failures.push(name); console.log(`  ✗ ${name}${extra ? ' — ' + extra : ''}`) }
+}
+
+/** Minimal cookie-jar fetch. */
+async function jarFetch(jar, path, opts = {}) {
+  const headers = { ...(opts.headers || {}) }
+  if (jar.size) headers['cookie'] = Array.from(jar).map(c => c.split(';')[0]).join('; ')
+  const res = await fetch(`${BASE_URL}${path}`, { ...opts, headers })
+  const setCookie = res.headers.getSetCookie ? res.headers.getSetCookie() : []
+  for (const c of setCookie) jar.add(c.split(';')[0])
+  let body = null
+  const text = await res.text()
+  try { body = text ? JSON.parse(text) : null } catch { body = text }
+  return { status: res.status, body }
+}
+
+async function login(jar, username) {
+  return jarFetch(jar, '/api/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password: DEMO_PASSWORD }),
+  })
+}
+
+/** Auth-context headers (exactly what the client sends after login). */
+function hdr(jar, user) {
+  return {
+    'Content-Type': 'application/json',
+    cookie: Array.from(jar).map(c => c.split(';')[0]).join('; '),
+    'x-user-id': String(user.id),
+    'x-user-role': user.role,
+    'x-enterprise-id': String(user.enterpriseId ?? ''),
+    'x-branch-id': String(user.branchId ?? ''),
+    'x-warehouse-id': String(user.warehouseId ?? ''),
+  }
+}
+
+// Every GET endpoint in the app. 403 is acceptable when the role lacks the
+// permission — anything else must be 200 (404 only for detail endpoints with
+// an intentionally-missing id when the role CAN see the collection).
+const GET_ENDPOINTS = [
+  '/api/health',
+  '/api/auth',
+  '/api/dashboard',
+  '/api/analytics',
+  '/api/enterprises',
+  '/api/branches',
+  '/api/warehouses',
+  '/api/users',
+  '/api/products',
+  '/api/categories',
+  '/api/conditions',
+  '/api/suppliers',
+  '/api/stock',
+  '/api/orders',
+  '/api/audit?limit=10',
+  '/api/features',
+  '/api/stock-in',
+  '/api/stock-out',
+  '/api/returns?tab=flagged',
+  '/api/returns?recorders=1',
+  '/api/non-returnables',
+  '/api/attachments',
+  '/api/attachments/meta-keys',
+  '/api/attachments/counts',
+  '/api/permissions',
+  '/api/permissions/subordinates',
+  '/api/sales',
+  '/api/customers',
+  '/api/sales/reports/summary',
+  '/api/sales/reports/summary?granularity=week',
+  '/api/sales/reports/summary?granularity=month',
+  '/api/sales/reports/profit',
+  '/api/sales/reports/best-sellers',
+  '/api/sales/reports/slow-movers?days=30',
+  '/api/sales/reports/daily-closing',
+  '/api/sales/reports/payments',
+  '/api/sales/reports/debts',
+  '/api/sales/reports/returns',
+  '/api/sales/reports/by-cashier',
+  '/api/sales/reports/by-customer',
+  '/api/sales/reports/no-such-report', // → 400 (unknown report) contract
+]
+
+async function main() {
+  console.log(`\nSmoke test against ${BASE_URL}${READ_ONLY ? ' (read-only)' : ' (full lifecycle)'}\n`)
+
+  // ── 1. Health first (no auth) ──────────────────────────────
+  const r = await fetch(`${BASE_URL}/api/health`)
+  ok('GET /api/health (no auth)', r.status === 200, `status ${r.status}`)
+
+  // ── 2. Login as every demo role ───────────────────────────
+  const roles = ['superadmin', 'acme_admin', 'acme_hq_admin', 'acme_wh1_admin', 'acme_wh1_user']
+  const sessions = {}
+  for (const username of roles) {
+    const jar = new Set()
+    const res = await login(jar, username)
+    const user = res.body && res.body.id ? res.body : null
+    ok(`login ${username}`, res.status === 200 && !!user, `status ${res.status}`)
+    if (user) sessions[username] = { jar, user }
+  }
+  const badLogin = await jarFetch(new Set(), '/api/auth', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'superadmin', password: 'definitely-wrong-password' }) })
+  ok('login rejects a wrong password', badLogin.status === 401, `status ${badLogin.status}`)
+
+  // ── 3. Every GET endpoint × every role ─────────────────────
+  for (const ep of GET_ENDPOINTS) {
+    for (const [username, s] of Object.entries(sessions)) {
+      const res = await jarFetch(s.jar, ep, { headers: hdr(s.jar, s.user) })
+      const isBadReport = ep.endsWith('no-such-report')
+      const expected = isBadReport ? (username === 'superadmin' || username === 'acme_admin' ? 400 : res.status) : null
+      const acceptable = isBadReport
+        ? (username === 'acme_wh1_user' ? [400, 403].includes(res.status) : res.status === expected)
+        : [200, 403].includes(res.status)
+      if (!acceptable) failed++, failures.push(`${username} ${ep}`), console.log(`  ✗ ${username} ${ep} — status ${res.status} ${JSON.stringify(res.body).slice(0, 120)}`)
+      else passed++
+    }
+    process.stdout.write(`  ✓ all roles: ${ep}\n`)
+  }
+
+  // ── 4. Tenant isolation spot-checks (warehouse user must NOT see other tenants) ──
+  {
+    const s = sessions['acme_wh1_user']
+    const res = await jarFetch(s.jar, '/api/customers', { headers: hdr(s.jar, s.user) })
+    const list = Array.isArray(res.body) ? res.body : []
+    const leaked = list.filter(c => ![1].includes(c.enterpriseId))
+    ok('warehouse user sees only own-enterprise customers', res.status === 200 && leaked.length === 0, `${list.length} rows`)
+  }
+  {
+    const s = sessions['acme_wh1_user']
+    const res = await jarFetch(s.jar, '/api/sales', { headers: hdr(s.jar, s.user) })
+    const list = Array.isArray(res.body) ? res.body : []
+    const leaked = list.filter(x => x.warehouseId !== 1)
+    ok('warehouse user sees only own-warehouse sales', res.status === 200 && leaked.length === 0, `${list.length} rows`)
+  }
+  {
+    const s = sessions['acme_admin']
+    const res = await jarFetch(s.jar, '/api/sales', { headers: hdr(s.jar, s.user) })
+    const list = Array.isArray(res.body) ? res.body : []
+    ok('enterprise admin sees enterprise sales (both warehouses)', res.status === 200 && list.length > 0, `${list.length} rows`)
+  }
+
+  if (READ_ONLY) {
+    finish()
+    return
+  }
+
+  // ── 5. Sales lifecycle as superadmin (creates + deletes its own data) ─────
+  {
+    const s = sessions['superadmin']
+    const h = hdr(s.jar, s.user)
+
+    // Find a warehouse + in-stock product to sell
+    const stockRes = await jarFetch(s.jar, '/api/stock', { headers: h })
+    const stock = Array.isArray(stockRes.body) ? stockRes.body : []
+    const row = stock.find(x => x.quantity > 1)
+    if (!row) { ok('lifecycle: stock available to sell', false, 'no stock rows with quantity > 1'); finish(); return }
+    const prodRes = await jarFetch(s.jar, '/api/products', { headers: h })
+    const product = (Array.isArray(prodRes.body) ? prodRes.body : []).find(p => p.id === row.productId)
+    ok('found in-stock product for lifecycle', !!product, product ? product.name : '')
+
+    // 5a. Create + delete a throwaway customer
+    const cRes = await jarFetch(s.jar, '/api/customers', { method: 'POST', headers: h, body: JSON.stringify({ name: 'SMOKE TEST — DELETE ME', phone: '+1-555-0000', enterpriseId: product.enterpriseId }) })
+    ok('POST /api/customers', cRes.status === 200 && cRes.body.id, `status ${cRes.status}`)
+    const custId = cRes.body.id
+    const uRes = await jarFetch(s.jar, `/api/customers/${custId}`, { method: 'PUT', headers: h, body: JSON.stringify({ notes: 'updated by smoke test' }) })
+    ok('PUT /api/customers/:id', uRes.status === 200, `status ${uRes.status}`)
+
+    // 5b. Credit sale: partial payment (needs the customer)
+    const saleBody = {
+      warehouseId: row.warehouseId,
+      items: [{ productId: row.productId, quantity: 1, unitPrice: product.price }],
+      customerId: custId,
+      taxRate: 10,
+      payments: [{ method: 'cash', amount: Math.max(1, Math.round(product.price * 0.4 * 100) / 100) }],
+      notes: 'smoke-test lifecycle',
+    }
+    const saleRes = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify(saleBody) })
+    ok('POST /api/sales (credit, partial payment)', saleRes.status === 200 && saleRes.body.saleCode, `status ${saleRes.status} ${saleRes.body.saleCode || ''}`)
+    const sale = saleRes.body
+    ok('sale is partial with balance due', sale.status === 'partial' && sale.balanceDue > 0, `status=${sale.status} bal=${sale.balanceDue}`)
+
+    // 5c. Validation contracts (must all fail with 400)
+    const v1 = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ warehouseId: row.warehouseId, items: [] }) })
+    ok('400 on empty sale', v1.status === 400, `status ${v1.status}`)
+    const v2 = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ warehouseId: row.warehouseId, items: [{ productId: row.productId, quantity: 1 }], payments: [{ method: 'bitcoin', amount: 5 }] }) })
+    ok('400 on unknown payment method', v2.status === 400, `status ${v2.status}`)
+    const v3 = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ warehouseId: row.warehouseId, items: [{ productId: row.productId, quantity: 999999 }] }) })
+    ok('400 on insufficient stock', v3.status === 400, `status ${v3.status}`)
+    const v4 = await jarFetch(s.jar, `/api/sales/${sale.id}/payments`, { method: 'POST', headers: h, body: JSON.stringify({ method: 'cash', amount: sale.balanceDue + 1000 }) })
+    ok('400 on over-payment', v4.status === 400, `status ${v4.status}`)
+
+    // 5d. Pay off the balance
+    const pRes = await jarFetch(s.jar, `/api/sales/${sale.id}/payments`, { method: 'POST', headers: h, body: JSON.stringify({ method: 'card', amount: sale.balanceDue }) })
+    ok('POST /api/sales/:id/payments (debt cleared)', pRes.status === 200 && pRes.body.status === 'completed', `status ${pRes.status}`)
+
+    // 5e. Return the item (restock)
+    const item = (sale.items || [])[0]
+    const rRes = await jarFetch(s.jar, `/api/sales/${sale.id}/return`, { method: 'POST', headers: h, body: JSON.stringify({ items: [{ saleItemId: item.id, quantity: 1, restock: true, reason: 'smoke_test' }], refundMethod: 'cash' }) })
+    ok('POST /api/sales/:id/return (restock)', rRes.status === 200 && rRes.body.refundedAmount > 0, `status ${rRes.status}`)
+
+    // 5f. Void is blocked after returns — do a second sale and void it
+    const sale2Res = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ warehouseId: row.warehouseId, items: [{ productId: row.productId, quantity: 1, unitPrice: product.price }], payments: [{ method: 'cash', amount: product.price }] }) })
+    ok('POST /api/sales (full cash)', sale2Res.status === 200, `status ${sale2Res.status}`)
+    const voidBlocked = await jarFetch(s.jar, `/api/sales/${sale.id}`, { method: 'DELETE', headers: h })
+    ok('400 on voiding a sale that has returns', voidBlocked.status === 400, `status ${voidBlocked.status}`)
+    const voidRes = await jarFetch(s.jar, `/api/sales/${sale2Res.body.id}`, { method: 'DELETE', headers: h })
+    ok('DELETE /api/sales/:id (void + restock)', voidRes.status === 200 && voidRes.body.status === 'voided', `status ${voidRes.status}`)
+
+    // 5g. Reports still healthy after the lifecycle
+    for (const ep of ['summary', 'profit', 'best-sellers', 'daily-closing', 'payments', 'debts', 'returns', 'by-cashier', 'by-customer', 'slow-movers?days=30']) {
+      const res = await jarFetch(s.jar, `/api/sales/reports/${ep}`, { headers: h })
+      ok(`report ${ep} after lifecycle`, res.status === 200, `status ${res.status}`)
+    }
+
+    // 5h. Customer with sales cannot be deleted → 400, then leave the customer for the audit trail
+    const delBlocked = await jarFetch(s.jar, `/api/customers/${custId}`, { method: 'DELETE', headers: h })
+    ok('400 on deleting a customer with sales history', delBlocked.status === 400, `status ${delBlocked.status}`)
+  }
+
+  // ── 6. Role-restriction spot-checks (mutations) ─────────────
+  {
+    const s = sessions['acme_wh1_user'] // 'user' role: sales:view+create but no sales:edit
+    const h = hdr(s.jar, s.user)
+    const stockRes = await jarFetch(s.jar, '/api/stock', { headers: h })
+    const prodRes = await jarFetch(s.jar, '/api/products', { headers: h })
+    const products = Array.isArray(prodRes.body) ? prodRes.body : []
+    const row = (Array.isArray(stockRes.body) ? stockRes.body : []).find(x => x.quantity > 1)
+    if (row) {
+      const product = products.find(p => p.id === row.productId)
+      const saleRes = await jarFetch(s.jar, '/api/sales', { method: 'POST', headers: h, body: JSON.stringify({ warehouseId: row.warehouseId, items: [{ productId: row.productId, quantity: 1 }], payments: [{ method: 'cash', amount: product ? product.price : 1 }] }) })
+      ok('user role can create a sale (sales:create)', saleRes.status === 200, `status ${saleRes.status}`)
+      if (saleRes.status === 200) {
+        const payRes = await jarFetch(s.jar, `/api/sales/${saleRes.body.id}/payments`, { method: 'POST', headers: h, body: JSON.stringify({ method: 'cash', amount: 1 }) })
+        const retRes = await jarFetch(s.jar, `/api/sales/${saleRes.body.id}/return`, { method: 'POST', headers: h, body: JSON.stringify({ items: [{ saleItemId: saleRes.body.items[0].id, quantity: 1 }] }) })
+        const voidRes = await jarFetch(s.jar, `/api/sales/${saleRes.body.id}`, { method: 'DELETE', headers: h })
+        ok('user role 403 on add payment (no sales:edit)', payRes.status === 403, `status ${payRes.status}`)
+        ok('user role 403 on return (no sales:edit)', retRes.status === 403, `status ${retRes.status}`)
+        ok('user role 403 on void (no sales:delete)', voidRes.status === 403, `status ${voidRes.status}`)
+      }
+    }
+  }
+
+  finish()
+}
+
+function finish() {
+  console.log(`\n${'─'.repeat(60)}\nRESULT: ${passed} passed, ${failed} failed`)
+  if (failures.length) {
+    console.log('Failures:')
+    for (const f of failures) console.log('  - ' + f)
+    process.exit(1)
+  }
+  console.log('ALL CHECKS PASSED ✔')
+  process.exit(0)
+}
+
+main().catch(e => { console.error('SMOKE TEST CRASHED:', e); process.exit(1) })

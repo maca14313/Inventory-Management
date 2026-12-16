@@ -25,6 +25,7 @@
  */
 
 import { orm } from './orm'
+import { all as dbAll } from './mysql'
 
 // ─── Core Types ─────────────────────────────────────────────
 
@@ -569,7 +570,234 @@ async function generateRecorderCode(tx: Tx, prefix: string, field: 'recorderCode
   return `${fullPrefix}${String(count + 1).padStart(4, '0')}`
 }
 
+// ─── Sales / POS helpers ─────────────────────────────────
+
+async function generateSaleCode(tx: Tx): Promise<string> {
+  const year = new Date().getFullYear()
+  const prefix = `SL-${year}-`
+  const count = await tx.sale.count({ where: { saleCode: { startsWith: prefix } } })
+  return `${prefix}${String(count + 1).padStart(4, '0')}`
+}
+
+/** Round to 2 decimal places (money). */
+function round2(n: number): number {
+  return Math.round((n + Number.EPSILON) * 100) / 100
+}
+
+/**
+ * FIFO-deduct `quantity` from open lots AND return the weighted-average
+ * cost per unit captured from those lots (the purchase cost recorded at
+ * stock-in time). Falls back to the product's cost for units without lot
+ * cost data. Throws when open lots are insufficient (same contract as
+ * deductLotsFIFO, used by the POS sale path).
+ */
+async function deductLotsFIFOWithCost(
+  tx: Tx,
+  ctx: AuthContext,
+  productId: number,
+  warehouseId: number,
+  quantity: number,
+  fallbackCost: number,
+): Promise<number> {
+  if (quantity <= 0) return 0
+  const openLots = await tx.lot.findMany({
+    where: { productId, warehouseId, remainingQty: { gt: 0 }, closedAt: null },
+    orderBy: { receivedDate: 'asc' },
+  })
+  const totalOpen = openLots.reduce((s, l) => s + l.remainingQty, 0)
+  if (totalOpen < quantity) {
+    throw new Error(
+      `Validation: insufficient stock for FIFO deduction (product #${productId}, warehouse #${warehouseId}): needed ${quantity}, available ${totalOpen}`,
+    )
+  }
+  let remaining = quantity
+  let costTotal = 0
+  for (const lot of openLots) {
+    if (remaining <= 0) break
+    const take = Math.min(lot.remainingQty, remaining)
+    const newRemaining = lot.remainingQty - take
+    await tx.lot.update({
+      where: { id: lot.id },
+      data: { remainingQty: newRemaining, closedAt: newRemaining === 0 ? new Date() : null },
+    })
+    costTotal += take * (lot.costPerUnit || 0)
+    remaining -= take
+  }
+  await tx.auditLog.create({
+    data: {
+      userId: ctx.userId,
+      enterpriseId: ctx.enterpriseId,
+      action: 'sale.fifo_deduct',
+      entity: 'Lot',
+      entityId: null,
+      details: `FIFO-deducted ${quantity} from product #${productId} / warehouse #${warehouseId} for a sale`,
+    },
+  })
+  return quantity > 0 ? costTotal / quantity : fallbackCost
+}
+
+/**
+ * Restock returned/voided sale units: increment the youngest open lot, or
+ * create an adjustment Lot when no open lot exists (mirrors the
+ * stock-out item restore behaviour).
+ */
+async function restockSaleUnits(
+  tx: Tx,
+  ctx: AuthContext,
+  productId: number,
+  warehouseId: number,
+  enterpriseId: number,
+  quantity: number,
+  unit: string,
+  costPerUnit: number,
+  note: string,
+): Promise<void> {
+  const openLots = await tx.lot.findMany({
+    where: { productId, warehouseId, remainingQty: { gt: 0 }, closedAt: null },
+    orderBy: { receivedDate: 'desc' },
+  })
+  if (openLots.length > 0) {
+    await tx.lot.update({
+      where: { id: openLots[0].id },
+      data: { remainingQty: { increment: quantity }, closedAt: null },
+    })
+  } else {
+    await createLot(tx, ctx, {
+      productId, warehouseId, enterpriseId,
+      quantity, unit, costPerUnit,
+      source: 'adjustment',
+      sourceRef: `SALE-RESTOCK-${Date.now()}`,
+      notes: note,
+    })
+  }
+  const s = await tx.stock.findUnique({
+    where: { productId_warehouseId: { productId, warehouseId } },
+  })
+  if (s) {
+    await tx.stock.update({ where: { id: s.id }, data: { quantity: { increment: quantity } } })
+  } else {
+    await tx.stock.create({ data: { productId, warehouseId, quantity } })
+  }
+}
+
+/** Build the SQL scope fragment for raw sale-report queries.
+ *  Returns { sql, params } to AND into the WHERE clause. `alias` is the
+ *  Sale table alias used in the query (e.g. 'S'). */
+async function saleScopeSql(ctx: AuthContext, alias = 'S'): Promise<{ sql: string; params: unknown[] }> {
+  if (ctx.role === 'super_admin') return { sql: '1=1', params: [] }
+  if (!ctx.enterpriseId) return { sql: '1=0', params: [] }
+  const parts = [`${alias}.enterpriseId = ?`]
+  const params: unknown[] = [ctx.enterpriseId]
+  const whIds = await getAccessibleWarehouseIds(ctx)
+  if (whIds.length === 0) return { sql: '1=0', params: [] }
+  parts.push(`${alias}.warehouseId IN (${whIds.map(() => '?').join(', ')})`)
+  params.push(...whIds)
+  return { sql: `(${parts.join(' AND ')})`, params }
+}
+
+/** Date-bucket SQL expression for grouping epoch-ms BIGINT timestamps. */
+function bucketExpr(alias: string, col: string, granularity: 'day' | 'week' | 'month'): string {
+  const ts = `FROM_UNIXTIME(${alias}.${col} / 1000)`
+  if (granularity === 'month') return `DATE_FORMAT(${ts}, '%Y-%m')`
+  if (granularity === 'week') return `DATE_FORMAT(${ts}, '%x-W%v')`
+  return `DATE_FORMAT(${ts}, '%Y-%m-%d')`
+}
+
+/** Parse a YYYY-MM-DD / ISO date string to epoch ms (null → null). */
+function parseDateMs(v: unknown): number | null {
+  if (v === undefined || v === null || v === '') return null
+  const t = typeof v === 'number' ? v : Date.parse(String(v))
+  return Number.isNaN(t) ? null : t
+}
+
 // ─── Domain Objects ────────────────────────────────────────
+
+// ─── Sales / POS types ───────────────────────────────────
+
+export type PaymentMethod =
+  | 'cash'
+  | 'card'
+  | 'bank_transfer'
+  | 'mobile_money'
+  | 'other'
+
+export const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'card', 'bank_transfer', 'mobile_money', 'other']
+
+export const PAYMENT_METHOD_LABELS: Record<string, string> = {
+  cash: 'Cash',
+  card: 'Card',
+  bank_transfer: 'Bank Transfer',
+  mobile_money: 'Mobile Money',
+  other: 'Other',
+}
+
+export interface Customer {
+  id: number; enterpriseId: number; name: string; phone: string; email: string
+  address: string; notes: string; isActive: boolean
+  createdAt: string; updatedAt: string
+  // Aggregates (present in list responses)
+  saleCount?: number
+  totalSpent?: number
+  debt?: number
+  lastSaleAt?: string | null
+}
+
+export type SaleStatus = 'completed' | 'partial' | 'unpaid' | 'voided'
+
+export interface Sale {
+  id: number; enterpriseId: number; warehouseId: number; saleCode: string
+  cashierId: number | null; customerId: number | null; customerName: string
+  subtotal: number; discountAmount: number; taxRate: number; taxAmount: number; total: number
+  amountPaid: number; balanceDue: number; refundedAmount: number
+  status: SaleStatus | string; notes: string; voidedAt: string | null
+  createdAt: string; updatedAt: string
+  warehouse?: { id: number; name: string } | null
+  cashier?: { id: number; fullName: string; username: string } | null
+  customer?: { id: number; name: string; phone: string } | null
+  items?: SaleItem[]
+  payments?: SalePayment[]
+  returns?: SaleReturn[]
+}
+
+export interface SaleItem {
+  id: number; saleId: number; productId: number; warehouseId: number
+  quantity: number; unit: string; unitPrice: number
+  unitCost: number; discount: number; lineTotal: number; notes: string
+  createdAt: string; updatedAt: string
+  product?: { id: number; name: string; sku: string; unit: string } | null
+  returnedQty?: number
+}
+
+export interface SalePayment {
+  id: number; saleId: number; method: string; amount: number
+  reference: string | null; receivedById: number | null
+  paidAt: string; createdAt: string; updatedAt: string
+}
+
+export interface SaleReturn {
+  id: number; saleId: number; saleItemId: number; quantity: number
+  unitPrice: number; refundAmount: number; restock: boolean
+  reason: string; refundMethod: string; appliedToBalance: number
+  notes: string; returnedAt: string; createdAt: string; updatedAt: string
+}
+
+export interface SaleInput {
+  warehouseId: number
+  items: Array<{
+    productId: number
+    quantity: number
+    unit?: string
+    unitPrice?: number
+    discount?: number
+    notes?: string
+  }>
+  customerId?: number | null
+  customerName?: string
+  discountAmount?: number
+  taxRate?: number
+  payments?: Array<{ method: string; amount: number; reference?: string | null }>
+  notes?: string
+}
 
 export const db = {
   // ── Enterprises ─────────────────────────────────────────
@@ -2781,6 +3009,1099 @@ export const db = {
           } as any : undefined,
         })),
       })) as NonReturnableRecorder[]
+    },
+  },
+
+  // ── Customers ───────────────────────────────────────────
+  customers: {
+    findMany: async (ctx: AuthContext, eid?: number, includeInactive = true): Promise<Customer[]> => {
+      const where: any = enterpriseScopedWhere(ctx, eid)
+      if (!includeInactive) where.isActive = true
+      const rows = await orm.customer.findMany({
+        where,
+        orderBy: { name: 'asc' },
+      })
+      if (rows.length === 0) return []
+      const ids = rows.map(r => r.id)
+      // Aggregates: sales count / spent / outstanding debt per customer
+      const agg = await orm.sale.groupBy({
+        by: ['customerId'],
+        where: { customerId: { in: ids }, status: { not: 'voided' } },
+        _count: { id: true },
+        _sum: { total: true, balanceDue: true },
+      })
+      const lastRows = await dbAll<{ customerId: number; lastAt: number }>(
+        `SELECT customerId, MAX(createdAt) AS lastAt FROM Sale WHERE status != 'voided' AND customerId IN (${ids.map(() => '?').join(', ')}) GROUP BY customerId`,
+        ids,
+      )
+      const lastMap = new Map(lastRows.map(r => [Number(r.customerId), Number(r.lastAt)]))
+      const aggMap = new Map(agg.map(a => [Number(a.customerId), a as unknown as { _count?: { id?: number }; _sum?: { total?: number; balanceDue?: number } }]))
+      return ser(rows.map(r => {
+        const a = aggMap.get(r.id)
+        const lastAt = lastMap.get(r.id)
+        return {
+          ...(r as unknown as Customer),
+          saleCount: Number(a?._count?.id ?? 0),
+          totalSpent: round2(Number(a?._sum?.total ?? 0)),
+          debt: round2(Number(a?._sum?.balanceDue ?? 0)),
+          lastSaleAt: lastAt ? new Date(lastAt).toISOString() : null,
+        }
+      })) as Customer[]
+    },
+    findById: async (ctx: AuthContext, id: number): Promise<Customer | null> => {
+      const r = await orm.customer.findUnique({ where: { id } })
+      if (!r) return null
+      if (!canAccessEnterprise(ctx, r.enterpriseId)) return null
+      const agg = await orm.sale.groupBy({
+        by: ['customerId'],
+        where: { customerId: id, status: { not: 'voided' } },
+        _count: { id: true },
+        _sum: { total: true, balanceDue: true },
+      })
+      return ser({
+        ...(r as unknown as Customer),
+        saleCount: Number((agg[0] as unknown as { _count?: { id?: number } })?._count?.id ?? 0),
+        totalSpent: round2(Number((agg[0] as unknown as { _sum?: { total?: number } })?._sum?.total ?? 0)),
+        debt: round2(Number((agg[0] as unknown as { _sum?: { balanceDue?: number } })?._sum?.balanceDue ?? 0)),
+      }) as Customer
+    },
+    create: async (ctx: AuthContext, d: Partial<Customer>): Promise<Customer> => {
+      const eid = d.enterpriseId ?? ctx.enterpriseId
+      if (!eid) throw new Error('Validation: enterpriseId is required')
+      if (ctx.role !== 'super_admin' && eid !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      if (!d.name?.trim()) throw new Error('Validation: name is required')
+      const r = await orm.customer.create({
+        data: {
+          enterpriseId: eid,
+          name: d.name.trim(),
+          phone: d.phone || '',
+          email: d.email || '',
+          address: d.address || '',
+          notes: d.notes || '',
+          isActive: d.isActive ?? true,
+        },
+      })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: eid,
+          action: 'customer.create', entity: 'Customer', entityId: r.id,
+          details: `Created customer "${r.name}"`,
+        },
+      })
+      return ser({ ...(r as unknown as Customer), saleCount: 0, totalSpent: 0, debt: 0 }) as Customer
+    },
+    update: async (ctx: AuthContext, id: number, d: Partial<Customer>): Promise<Customer> => {
+      const existing = await orm.customer.findUnique({ where: { id } })
+      if (!existing) throw new Error('Not found')
+      if (!canAccessEnterprise(ctx, existing.enterpriseId)) throw new Error('FORBIDDEN')
+      const r = await orm.customer.update({
+        where: { id },
+        data: {
+          ...(d.name !== undefined && d.name !== '' ? { name: d.name } : {}),
+          ...(d.phone !== undefined ? { phone: d.phone } : {}),
+          ...(d.email !== undefined ? { email: d.email } : {}),
+          ...(d.address !== undefined ? { address: d.address } : {}),
+          ...(d.notes !== undefined ? { notes: d.notes } : {}),
+          ...(d.isActive !== undefined ? { isActive: d.isActive } : {}),
+        },
+      })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: existing.enterpriseId,
+          action: 'customer.update', entity: 'Customer', entityId: id,
+          details: `Updated customer "${existing.name}"`,
+        },
+      })
+      return ser(r) as Customer
+    },
+    remove: async (ctx: AuthContext, id: number): Promise<void> => {
+      const existing = await orm.customer.findUnique({ where: { id } })
+      if (!existing) throw new Error('Not found')
+      if (!canAccessEnterprise(ctx, existing.enterpriseId)) throw new Error('FORBIDDEN')
+      const saleCount = await orm.sale.count({ where: { customerId: id } })
+      if (saleCount > 0) {
+        throw new Error(`Validation: customer "${existing.name}" has ${saleCount} sale(s) on record — deactivate instead of deleting`)
+      }
+      await orm.customer.delete({ where: { id } })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: existing.enterpriseId,
+          action: 'customer.delete', entity: 'Customer', entityId: id,
+          details: `Deleted customer "${existing.name}"`,
+        },
+      })
+    },
+  },
+
+  // ── Sales (POS) ─────────────────────────────────────────
+  sales: {
+    findMany: async (
+      ctx: AuthContext,
+      filters?: {
+        from?: unknown; to?: unknown
+        status?: string
+        cashierId?: number
+        customerId?: number
+        warehouseId?: number
+        search?: string
+        limit?: number
+      },
+    ): Promise<Sale[]> => {
+      const where: any = {}
+      const fromMs = parseDateMs(filters?.from)
+      const toMs = parseDateMs(filters?.to)
+      if (fromMs !== null || toMs !== null) {
+        where.createdAt = {
+          ...(fromMs !== null ? { gte: fromMs } : {}),
+          ...(toMs !== null ? { lte: toMs } : {}),
+        }
+      }
+      if (filters?.status) where.status = filters.status
+      if (filters?.cashierId) where.cashierId = filters.cashierId
+      if (filters?.customerId) where.customerId = filters.customerId
+      if (filters?.warehouseId) where.warehouseId = filters.warehouseId
+      if (filters?.search) {
+        where.OR = [
+          { saleCode: { containsInsensitive: filters.search } },
+          { customerName: { containsInsensitive: filters.search } },
+        ]
+      }
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return []
+      if (ctx.role !== 'super_admin') {
+        where.enterpriseId = ctx.enterpriseId
+        const whIds = await getAccessibleWarehouseIds(ctx)
+        if (whIds.length === 0) return []
+        if (filters?.warehouseId) {
+          if (!whIds.includes(filters.warehouseId)) return []
+          where.warehouseId = filters.warehouseId
+        } else {
+          where.warehouseId = { in: whIds }
+        }
+      }
+      const rows = await orm.sale.findMany({
+        where,
+        orderBy: { id: 'desc' },
+        take: filters?.limit ?? 500,
+        include: {
+          warehouse: { select: { id: true, name: true } },
+          cashier: { select: { id: true, fullName: true, username: true } },
+          customer: { select: { id: true, name: true, phone: true } },
+          items: { include: { product: { select: { id: true, name: true, sku: true, unit: true } } } },
+          payments: true,
+          returns: true,
+        },
+      })
+      const withReturnedQty = rows.map(r => ({
+        ...r,
+        items: (r.items as unknown as SaleItem[]).map(it => ({
+          ...it,
+          returnedQty: (r.returns as unknown as SaleReturn[])
+            .filter(ret => ret.saleItemId === it.id)
+            .reduce((s, ret) => s + ret.quantity, 0),
+        })),
+      }))
+      return ser(withReturnedQty) as Sale[]
+    },
+
+    findById: async (ctx: AuthContext, id: number): Promise<Sale | null> => {
+      const r = await orm.sale.findUnique({
+        where: { id },
+        include: {
+          warehouse: { select: { id: true, name: true } },
+          cashier: { select: { id: true, fullName: true, username: true } },
+          customer: { select: { id: true, name: true, phone: true } },
+          items: { include: { product: { select: { id: true, name: true, sku: true, unit: true } } } },
+          payments: { include: { receivedBy: { select: { fullName: true } } } },
+          returns: true,
+        },
+      })
+      if (!r) return null
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return null
+      if (ctx.role !== 'super_admin' && r.enterpriseId !== ctx.enterpriseId) return null
+      const withReturnedQty = {
+        ...r,
+        items: (r.items as unknown as SaleItem[]).map(it => ({
+          ...it,
+          returnedQty: (r.returns as unknown as SaleReturn[])
+            .filter(ret => ret.saleItemId === it.id)
+            .reduce((s, ret) => s + ret.quantity, 0),
+        })),
+      }
+      return ser(withReturnedQty) as Sale
+    },
+
+    /** Create a complete POS sale in ONE transaction: FIFO lot deduction with
+     *  cost capture, stock decrement, line items, payments, balance due. */
+    create: async (ctx: AuthContext, d: SaleInput): Promise<Sale> => {
+      // ── Validation (outside the transaction) ─────────────
+      if (!d.warehouseId) throw new Error('Validation: warehouseId is required')
+      const items = d.items ?? []
+      if (!Array.isArray(items) || items.length === 0) throw new Error('Validation: a sale needs at least one item')
+      const wh = await orm.warehouse.findUnique({ where: { id: d.warehouseId } })
+      if (!wh) throw new Error(`Validation: warehouse #${d.warehouseId} not found`)
+      if (!canAccessWarehouse(ctx, wh.enterpriseId, wh.branchId, wh.id)) throw new Error('FORBIDDEN')
+      const enterpriseId = wh.enterpriseId
+
+      let customer: { id: number; name: string; enterpriseId: number } | null = null
+      if (d.customerId) {
+        customer = await orm.customer.findUnique({ where: { id: d.customerId } })
+        if (!customer) throw new Error(`Validation: customer #${d.customerId} not found`)
+        if (customer.enterpriseId !== enterpriseId) throw new Error('Validation: customer belongs to a different enterprise')
+      }
+
+      // Validate items + compute totals
+      let subtotal = 0
+      const validated: Array<{
+        productId: number; quantity: number; unit: string; unitPrice: number
+        discount: number; lineTotal: number; cost: number; notes: string
+      }> = []
+      const productCache = new Map<number, { id: number; name: string; unit: string; price: number; cost: number }>()
+      for (const it of items) {
+        const qty = Number(it.quantity)
+        if (!Number.isInteger(qty) || qty <= 0) throw new Error('Validation: every line item needs a positive whole quantity')
+        const prod = productCache.get(it.productId) ?? await orm.product.findUnique({ where: { id: it.productId } })
+        if (!prod) throw new Error(`Validation: product #${it.productId} not found`)
+        productCache.set(it.productId, prod)
+        if (prod.enterpriseId !== enterpriseId) throw new Error(`Validation: product "${prod.name}" belongs to a different enterprise`)
+        const unitPrice = round2(Number(it.unitPrice ?? prod.price))
+        if (unitPrice < 0) throw new Error(`Validation: unit price cannot be negative for "${prod.name}"`)
+        const gross = round2(unitPrice * qty)
+        const discount = round2(Number(it.discount ?? 0))
+        if (discount < 0 || discount > gross) throw new Error(`Validation: line discount for "${prod.name}" must be between 0 and ${gross}`)
+        const lineTotal = round2(gross - discount)
+        subtotal = round2(subtotal + lineTotal)
+        validated.push({
+          productId: it.productId, quantity: qty, unit: it.unit || prod.unit,
+          unitPrice, discount, lineTotal, cost: prod.cost,
+          notes: it.notes || '',
+        })
+      }
+
+      const discountAmount = round2(Math.max(0, Math.min(Number(d.discountAmount ?? 0), subtotal)))
+      const taxRate = Math.max(0, Number(d.taxRate ?? 0))
+      if (taxRate > 100) throw new Error('Validation: tax rate cannot exceed 100%')
+      const taxAmount = round2((subtotal - discountAmount) * taxRate / 100)
+      const total = round2(subtotal - discountAmount + taxAmount)
+
+      const payments = (d.payments ?? []).map(p => ({
+        method: p.method,
+        amount: round2(Number(p.amount)),
+        reference: p.reference ?? null,
+      }))
+      for (const p of payments) {
+        if (!PAYMENT_METHODS.includes(p.method as PaymentMethod)) {
+          throw new Error(`Validation: unknown payment method "${p.method}"`)
+        }
+        if (!(p.amount > 0)) throw new Error('Validation: every payment needs a positive amount')
+      }
+      const amountPaid = round2(payments.reduce((s, p) => s + p.amount, 0))
+      const balanceDue = round2(Math.max(0, total - amountPaid))
+      if (balanceDue > 0.005 && !d.customerId) {
+        throw new Error('Validation: credit sales (unpaid balance) require a customer')
+      }
+      if (amountPaid > total + 0.005) {
+        throw new Error(`Validation: payments (${amountPaid.toFixed(2)}) exceed the sale total (${total.toFixed(2)}) — give the change to the customer instead of recording it`)
+      }
+      const status: SaleStatus = balanceDue <= 0.005 ? 'completed' : (amountPaid > 0 ? 'partial' : 'unpaid')
+
+      // ── Create (single transaction) ──────────────────────
+      const created = await orm.$transaction(async (tx) => {
+        // Stock availability check first (fast, clear error)
+        for (const v of validated) {
+          const s = await tx.stock.findUnique({
+            where: { productId_warehouseId: { productId: v.productId, warehouseId: d.warehouseId! } },
+          })
+          const currentQty = s?.quantity ?? 0
+          if (currentQty < v.quantity) {
+            throw new Error(`Validation: insufficient stock for "${productCache.get(v.productId)!.name}" — only ${currentQty} available in ${wh.name}`)
+          }
+        }
+        const saleCode = await generateSaleCode(tx)
+        const sale = await tx.sale.create({
+          data: {
+            enterpriseId,
+            warehouseId: d.warehouseId!,
+            saleCode,
+            cashierId: ctx.userId || null,
+            customerId: d.customerId ?? null,
+            customerName: customer?.name ?? d.customerName ?? 'Walk-in',
+            subtotal,
+            discountAmount,
+            taxRate,
+            taxAmount,
+            total,
+            amountPaid,
+            balanceDue,
+            refundedAmount: 0,
+            status,
+            notes: d.notes || '',
+            voidedAt: null,
+          },
+        })
+        for (const v of validated) {
+          const unitCost = await deductLotsFIFOWithCost(tx, ctx, v.productId, d.warehouseId!, v.quantity, v.cost)
+          const s = await tx.stock.findUnique({
+            where: { productId_warehouseId: { productId: v.productId, warehouseId: d.warehouseId! } },
+          })
+          if (s) {
+            await tx.stock.update({ where: { id: s.id }, data: { quantity: { decrement: v.quantity } } })
+          }
+          await tx.saleItem.create({
+            data: {
+              saleId: sale.id,
+              productId: v.productId,
+              warehouseId: d.warehouseId!,
+              quantity: v.quantity,
+              unit: v.unit,
+              unitPrice: v.unitPrice,
+              unitCost: round2(unitCost),
+              discount: v.discount,
+              lineTotal: v.lineTotal,
+              notes: v.notes,
+            },
+          })
+        }
+        for (const p of payments) {
+          await tx.salePayment.create({
+            data: {
+              saleId: sale.id,
+              method: p.method,
+              amount: p.amount,
+              reference: p.reference,
+              receivedById: ctx.userId || null,
+              paidAt: new Date(),
+            },
+          })
+        }
+        await tx.auditLog.create({
+          data: {
+            userId: ctx.userId, enterpriseId,
+            action: 'sale.create', entity: 'Sale', entityId: sale.id,
+            details: `Sale ${saleCode}: ${validated.length} line(s), total ${total.toFixed(2)} (subtotal ${subtotal.toFixed(2)}, discount ${discountAmount.toFixed(2)}, tax ${taxAmount.toFixed(2)}), paid ${amountPaid.toFixed(2)}, balance ${balanceDue.toFixed(2)}, status ${status}`,
+          },
+        })
+        return sale
+      })
+      return (await db.sales.findById(ctx, created.id))!
+    },
+
+    /** Add a payment to an existing (partial/unpaid) sale — paying off debt. */
+    addPayment: async (
+      ctx: AuthContext,
+      id: number,
+      p: { method: string; amount: number; reference?: string | null },
+    ): Promise<Sale> => {
+      const sale = await orm.sale.findUnique({ where: { id } })
+      if (!sale) throw new Error('Not found')
+      if (ctx.role !== 'super_admin' && sale.enterpriseId !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      if (sale.status === 'voided') throw new Error('Validation: cannot add payments to a voided sale')
+      const amount = round2(Number(p.amount))
+      if (!PAYMENT_METHODS.includes(p.method as PaymentMethod)) throw new Error(`Validation: unknown payment method "${p.method}"`)
+      if (!(amount > 0)) throw new Error('Validation: payment amount must be positive')
+      if (sale.balanceDue <= 0.005) throw new Error('Validation: this sale is already fully paid')
+      if (amount > sale.balanceDue + 0.005) throw new Error(`Validation: payment exceeds the outstanding balance of ${sale.balanceDue.toFixed(2)}`)
+      await orm.$transaction(async (tx) => {
+        await tx.salePayment.create({
+          data: {
+            saleId: id, method: p.method, amount,
+            reference: p.reference ?? null,
+            receivedById: ctx.userId || null,
+            paidAt: new Date(),
+          },
+        })
+        const newBalance = round2(sale.balanceDue - amount)
+        await tx.sale.update({
+          where: { id },
+          data: {
+            amountPaid: round2(sale.amountPaid + amount),
+            balanceDue: newBalance,
+            status: newBalance <= 0.005 ? 'completed' : 'partial',
+          },
+        })
+        await tx.auditLog.create({
+          data: {
+            userId: ctx.userId, enterpriseId: sale.enterpriseId,
+            action: 'sale.payment', entity: 'Sale', entityId: id,
+            details: `Payment of ${amount.toFixed(2)} via ${p.method} on sale ${sale.saleCode}; balance now ${newBalance.toFixed(2)}`,
+          },
+        })
+      })
+      return (await db.sales.findById(ctx, id))!
+    },
+
+    /** Return items from a sale: refund (cash/method or debt reduction) + optional restock. */
+    createReturn: async (
+      ctx: AuthContext,
+      id: number,
+      d: {
+        items: Array<{ saleItemId: number; quantity: number; refundAmount?: number; restock?: boolean; reason?: string; notes?: string }>
+        refundMethod?: string
+        notes?: string
+      },
+    ): Promise<Sale> => {
+      const sale = await orm.sale.findUnique({ where: { id }, include: { items: true, returns: true } })
+      if (!sale) throw new Error('Not found')
+      if (ctx.role !== 'super_admin' && sale.enterpriseId !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      if (sale.status === 'voided') throw new Error('Validation: cannot return items from a voided sale')
+      const refundMethod = d.refundMethod ?? 'cash'
+      if (!PAYMENT_METHODS.includes(refundMethod as PaymentMethod)) throw new Error(`Validation: unknown refund method "${refundMethod}"`)
+      const lines = d.items ?? []
+      if (!Array.isArray(lines) || lines.length === 0) throw new Error('Validation: a return needs at least one item')
+
+      const returnedByItem = new Map<number, number>()
+      for (const r of sale.returns) returnedByItem.set(r.saleItemId, (returnedByItem.get(r.saleItemId) ?? 0) + r.quantity)
+
+      const validatedReturns: Array<{
+        saleItemId: number; quantity: number; unitPrice: number; refundAmount: number
+        restock: boolean; reason: string; notes: string
+        productId: number; warehouseId: number; unit: string; unitCost: number
+      }> = []
+      let totalRefund = 0
+      for (const line of lines) {
+        const item = (sale.items as unknown as SaleItem[]).find(i => i.id === line.saleItemId)
+        if (!item) throw new Error(`Validation: sale item #${line.saleItemId} is not part of sale ${sale.saleCode}`)
+        const qty = Number(line.quantity)
+        if (!Number.isInteger(qty) || qty <= 0) throw new Error('Validation: return quantity must be a positive whole number')
+        const already = returnedByItem.get(item.id) ?? 0
+        if (already + qty > item.quantity) {
+          throw new Error(`Validation: cannot return ${already + qty} of an item whose sold quantity is ${item.quantity}`)
+        }
+        const netPerUnit = item.quantity > 0 ? item.unitPrice - item.discount / item.quantity : item.unitPrice
+        const defaultRefund = round2(netPerUnit * qty)
+        const refund = round2(Number(line.refundAmount ?? defaultRefund))
+        if (refund < 0) throw new Error('Validation: refund amount cannot be negative')
+        totalRefund = round2(totalRefund + refund)
+        validatedReturns.push({
+          saleItemId: item.id, quantity: qty, unitPrice: item.unitPrice,
+          refundAmount: refund, restock: line.restock ?? true,
+          reason: line.reason || 'customer_return', notes: line.notes || '',
+          productId: item.productId, warehouseId: item.warehouseId,
+          unit: item.unit, unitCost: item.unitCost,
+        })
+        returnedByItem.set(item.id, already + qty)
+      }
+
+      await orm.$transaction(async (tx) => {
+        let appliedToBalance = 0
+        for (const v of validatedReturns) {
+          if (v.restock) {
+            await restockSaleUnits(
+              tx, ctx, v.productId, v.warehouseId, sale.enterpriseId,
+              v.quantity, v.unit, v.unitCost,
+              `Restock of returned sale item #${v.saleItemId} (sale ${sale.saleCode})`,
+            )
+          }
+          await tx.saleReturn.create({
+            data: {
+              saleId: id, saleItemId: v.saleItemId,
+              quantity: v.quantity, unitPrice: v.unitPrice,
+              refundAmount: v.refundAmount, restock: v.restock,
+              reason: v.reason, refundMethod,
+              appliedToBalance: 0, // fixed below
+              notes: v.notes,
+              returnedAt: new Date(),
+            },
+          })
+        }
+        // Debt reduction first: if the sale still has a balance, refunds pay it down
+        if (sale.balanceDue > 0.005) {
+          appliedToBalance = round2(Math.min(sale.balanceDue, totalRefund))
+          const newBalance = round2(sale.balanceDue - appliedToBalance)
+          const newStatus: string = newBalance <= 0.005 ? 'completed' : 'partial'
+          await tx.sale.update({
+            where: { id },
+            data: {
+              balanceDue: newBalance,
+              status: newStatus,
+              refundedAmount: round2(sale.refundedAmount + totalRefund),
+            },
+          })
+        } else {
+          await tx.sale.update({
+            where: { id },
+            data: { refundedAmount: round2(sale.refundedAmount + totalRefund) },
+          })
+        }
+        if (appliedToBalance > 0) {
+          // Stamp the balance-applied amount onto the just-created return rows
+          const rets = await tx.saleReturn.findMany({ where: { saleId: id }, orderBy: { id: 'desc' }, take: validatedReturns.length })
+          for (let i = 0; i < rets.length; i++) {
+            await tx.saleReturn.update({
+              where: { id: rets[i].id },
+              data: { appliedToBalance: validatedReturns[i]?.refundAmount ?? 0 },
+            })
+          }
+        }
+        await tx.auditLog.create({
+          data: {
+            userId: ctx.userId, enterpriseId: sale.enterpriseId,
+            action: 'sale.return', entity: 'Sale', entityId: id,
+            details: `Returned ${validatedReturns.reduce((s, v) => s + v.quantity, 0)} unit(s) on sale ${sale.saleCode}: refund ${totalRefund.toFixed(2)} via ${refundMethod} (debt reduced by ${appliedToBalance.toFixed(2)})`,
+          },
+        })
+      })
+      return (await db.sales.findById(ctx, id))!
+    },
+
+    /** Void a sale: full reversal (restore stock via lots) — keeps the record for audit. */
+    voidSale: async (ctx: AuthContext, id: number): Promise<Sale> => {
+      const sale = await orm.sale.findUnique({ where: { id }, include: { items: true, returns: true } })
+      if (!sale) throw new Error('Not found')
+      if (ctx.role !== 'super_admin' && sale.enterpriseId !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      if (sale.status === 'voided') throw new Error('Validation: this sale is already voided')
+      if (sale.returns.length > 0) throw new Error('Validation: a sale with returns cannot be voided — record a full return instead')
+      await orm.$transaction(async (tx) => {
+        for (const item of sale.items as unknown as SaleItem[]) {
+          await restockSaleUnits(
+            tx, ctx, item.productId, item.warehouseId, sale.enterpriseId,
+            item.quantity, item.unit, item.unitCost,
+            `Reversal of voided sale ${sale.saleCode} (item #${item.id})`,
+          )
+        }
+        await tx.sale.update({
+          where: { id },
+          data: { status: 'voided', voidedAt: new Date(), balanceDue: 0 },
+        })
+        await tx.auditLog.create({
+          data: {
+            userId: ctx.userId, enterpriseId: sale.enterpriseId,
+            action: 'sale.void', entity: 'Sale', entityId: id,
+            details: `Voided sale ${sale.saleCode}: restored ${(sale.items as unknown as SaleItem[]).length} line(s) to stock`,
+          },
+        })
+      })
+      return (await db.sales.findById(ctx, id))!
+    },
+  },
+
+  // ── Sales Reports ────────────────────────────────────────
+  reports: {
+    /** Sales summary: revenue / count / avg sale by day|week|month + totals + profit. */
+    summary: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown; granularity?: string },
+    ): Promise<Record<string, unknown>> => {
+      const granularity = (['day', 'week', 'month'].includes(String(opts.granularity)) ? opts.granularity : 'day') as 'day' | 'week' | 'month'
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') {
+        return { granularity, from, to, buckets: [], totals: { revenue: 0, saleCount: 0, avgSale: 0, discountTotal: 0, taxTotal: 0, collected: 0, outstanding: 0, refunds: 0, profit: 0 } }
+      }
+      const bucket = bucketExpr('S', 'createdAt', granularity)
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT ${bucket} AS bucket, COUNT(*) AS saleCount,
+          COALESCE(SUM(S.subtotal),0) AS grossSubtotal,
+          COALESCE(SUM(S.discountAmount),0) AS discountTotal,
+          COALESCE(SUM(S.taxAmount),0) AS taxTotal,
+          COALESCE(SUM(S.total),0) AS revenue,
+          COALESCE(SUM(S.amountPaid),0) AS collected,
+          COALESCE(SUM(S.balanceDue),0) AS outstanding,
+          COALESCE(AVG(S.total),0) AS avgSale
+        FROM Sale S
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY bucket ORDER BY bucket ASC`,
+        [from, to, ...scope.params],
+      )
+      const lineProfit = await dbAll<{ bucket: string; lineProfit: number }>(
+        `SELECT ${bucket} AS bucket, COALESCE(SUM(I.lineTotal - I.unitCost * I.quantity),0) AS lineProfit
+        FROM SaleItem I JOIN Sale S ON S.id = I.saleId
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY bucket ORDER BY bucket ASC`,
+        [from, to, ...scope.params],
+      )
+      const profitByBucket = new Map(lineProfit.map(r => [String(r.bucket), Number(r.lineProfit)]))
+      const buckets = rows.map(r => ({
+        bucket: String(r.bucket),
+        saleCount: Number(r.saleCount),
+        grossSubtotal: round2(Number(r.grossSubtotal)),
+        discountTotal: round2(Number(r.discountTotal)),
+        taxTotal: round2(Number(r.taxTotal)),
+        revenue: round2(Number(r.revenue)),
+        collected: round2(Number(r.collected)),
+        outstanding: round2(Number(r.outstanding)),
+        avgSale: round2(Number(r.avgSale)),
+        profit: round2(Number(profitByBucket.get(String(r.bucket)) ?? 0) - Number(r.discountTotal)),
+      }))
+      const revenue = round2(buckets.reduce((s, b) => s + b.revenue, 0))
+      const saleCount = buckets.reduce((s, b) => s + b.saleCount, 0)
+      const totals = {
+        revenue,
+        saleCount,
+        avgSale: saleCount > 0 ? round2(revenue / saleCount) : 0,
+        discountTotal: round2(buckets.reduce((s, b) => s + b.discountTotal, 0)),
+        taxTotal: round2(buckets.reduce((s, b) => s + b.taxTotal, 0)),
+        collected: round2(buckets.reduce((s, b) => s + b.collected, 0)),
+        outstanding: round2(buckets.reduce((s, b) => s + b.outstanding, 0)),
+        profit: round2(buckets.reduce((s, b) => s + b.profit, 0)),
+      }
+      return { granularity, from, to, buckets, totals }
+    },
+
+    /** Profit by product AND by period — both from the same date-ranged query set. */
+    profit: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown; granularity?: string },
+    ): Promise<Record<string, unknown>> => {
+      const granularity = (['day', 'week', 'month'].includes(String(opts.granularity)) ? opts.granularity : 'day') as 'day' | 'week' | 'month'
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      const empty = { from, to, granularity, byProduct: [], byPeriod: [], totals: { revenue: 0, cost: 0, profit: 0, margin: 0 } }
+      if (scope.sql === '1=0') return empty
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT I.productId, P.name, P.sku, P.unit,
+          SUM(I.quantity) AS qtySold,
+          COALESCE(MAX(RT.returnedQty), 0) AS returnedQty,
+          SUM(I.lineTotal) AS grossRevenue,
+          COALESCE(MAX(RT.refunded), 0) AS refunded,
+          SUM(I.unitCost * I.quantity) AS cost
+        FROM SaleItem I
+        JOIN Sale S ON S.id = I.saleId
+        JOIN Product P ON P.id = I.productId
+        LEFT JOIN (
+          SELECT saleItemId, SUM(quantity) AS returnedQty, SUM(refundAmount) AS refunded,
+            SUM(CASE WHEN restock = 1 THEN 1 ELSE 0 END) AS restockCount
+          FROM SaleReturn GROUP BY saleItemId
+        ) RT ON RT.saleItemId = I.id
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY I.productId, P.name, P.sku, P.unit
+        ORDER BY grossRevenue DESC`,
+        [from, to, ...scope.params],
+      )
+      const byProduct = rows.map(r => {
+        const qtySold = Number(r.qtySold)
+        const returnedQty = Number(r.returnedQty)
+        const grossRevenue = round2(Number(r.grossRevenue))
+        const refunded = round2(Number(r.refunded))
+        const netRevenue = round2(grossRevenue - refunded)
+        const cost = round2(Number(r.cost))
+        const profit = round2(netRevenue - cost)
+        return {
+          productId: Number(r.productId), name: String(r.name), sku: String(r.sku), unit: String(r.unit),
+          qtySold, returnedQty, netQtySold: qtySold - returnedQty,
+          grossRevenue, refunded, netRevenue, cost, profit,
+          margin: netRevenue > 0 ? round2(profit / netRevenue * 100) : 0,
+        }
+      })
+      const bucket = bucketExpr('S', 'createdAt', granularity)
+      const periodRows = await dbAll<{ bucket: string; revenue: number; cost: number }>(
+        `SELECT ${bucket} AS bucket,
+          COALESCE(SUM(I.lineTotal),0) AS revenue,
+          COALESCE(SUM(I.unitCost * I.quantity),0) AS cost
+        FROM SaleItem I JOIN Sale S ON S.id = I.saleId
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY bucket ORDER BY bucket ASC`,
+        [from, to, ...scope.params],
+      )
+      const byPeriod = periodRows.map(r => {
+        const revenue = round2(Number(r.revenue))
+        const cost = round2(Number(r.cost))
+        const profit = round2(revenue - cost)
+        return { bucket: String(r.bucket), revenue, cost, profit, margin: revenue > 0 ? round2(profit / revenue * 100) : 0 }
+      })
+      const revenue = round2(byProduct.reduce((s, p) => s + p.netRevenue, 0))
+      const cost = round2(byProduct.reduce((s, p) => s + p.cost, 0))
+      const profit = round2(revenue - cost)
+      return {
+        from, to, granularity, byProduct, byPeriod,
+        totals: { revenue, cost, profit, margin: revenue > 0 ? round2(profit / revenue * 100) : 0 },
+      }
+    },
+
+    /** Best sellers (by qty and by revenue) + slow movers/dead stock in one report. */
+    bestSellers: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown; limit?: number },
+    ): Promise<Record<string, unknown>> => {
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const limit = Math.max(1, Math.min(Number(opts.limit ?? 10), 100))
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { from, to, byQty: [], byRevenue: [] }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT I.productId, P.name, P.sku, P.unit,
+          SUM(I.quantity) AS qtySold,
+          COALESCE(MAX(RT.returnedQty), 0) AS returnedQty,
+          SUM(I.lineTotal) AS grossRevenue,
+          COALESCE(MAX(RT.refunded), 0) AS refunded
+        FROM SaleItem I
+        JOIN Sale S ON S.id = I.saleId
+        JOIN Product P ON P.id = I.productId
+        LEFT JOIN (
+          SELECT saleItemId, SUM(quantity) AS returnedQty, SUM(refundAmount) AS refunded
+          FROM SaleReturn GROUP BY saleItemId
+        ) RT ON RT.saleItemId = I.id
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY I.productId, P.name, P.sku, P.unit
+        ORDER BY qtySold DESC
+        LIMIT 100`,
+        [from, to, ...scope.params],
+      )
+      const mapped = rows.map(r => ({
+        productId: Number(r.productId), name: String(r.name), sku: String(r.sku), unit: String(r.unit),
+        qtySold: Number(r.qtySold), returnedQty: Number(r.returnedQty),
+        netQty: Number(r.qtySold) - Number(r.returnedQty),
+        netRevenue: round2(Number(r.grossRevenue) - Number(r.refunded)),
+      }))
+      const byQty = [...mapped].sort((a, b) => b.netQty - a.netQty || b.netRevenue - a.netRevenue).slice(0, limit)
+      const byRevenue = [...mapped].sort((a, b) => b.netRevenue - a.netRevenue || b.netQty - a.netQty).slice(0, limit)
+      return { from, to, byQty, byRevenue }
+    },
+
+    /** Slow movers & dead stock: in-stock products with no (or stale) sales. */
+    slowMovers: async (
+      ctx: AuthContext,
+      opts: { days?: number },
+    ): Promise<Record<string, unknown>> => {
+      const days = Math.max(1, Math.min(Number(opts.days ?? 30), 3650))
+      const cutoff = Date.now() - days * 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { days, cutoff, slowMovers: [], deadStock: [] }
+      const entWhere = ctx.role === 'super_admin' ? '1=1' : 'P.enterpriseId = ?'
+      const entParams = ctx.role === 'super_admin' ? [] : [ctx.enterpriseId]
+      const whIds = ctx.role === 'super_admin'
+        ? (await orm.warehouse.findMany({ select: { id: true } })).map(w => w.id)
+        : await getAccessibleWarehouseIds(ctx)
+      if (whIds.length === 0) return { days, cutoff, slowMovers: [], deadStock: [] }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT P.id, P.name, P.sku, P.unit,
+          COALESCE(ST.totalQty, 0) AS totalQty,
+          LS.lastSaleAt
+        FROM Product P
+        LEFT JOIN (
+          SELECT productId, SUM(quantity) AS totalQty FROM Stock
+          WHERE warehouseId IN (${whIds.map(() => '?').join(', ')})
+          GROUP BY productId
+        ) ST ON ST.productId = P.id
+        LEFT JOIN (
+          SELECT I.productId, MAX(S.createdAt) AS lastSaleAt
+          FROM SaleItem I JOIN Sale S ON S.id = I.saleId
+          WHERE S.status != 'voided' AND ${scope.sql}
+          GROUP BY I.productId
+        ) LS ON LS.productId = P.id
+        WHERE P.isActive = 1 AND COALESCE(ST.totalQty, 0) > 0 AND (LS.lastSaleAt IS NULL OR LS.lastSaleAt < ?) AND ${entWhere}
+        ORDER BY LS.lastSaleAt ASC
+        LIMIT 500`,
+        [...whIds, ...scope.params, cutoff, ...entParams],
+      )
+      const mapped = rows.map(r => ({
+        productId: Number(r.id), name: String(r.name), sku: String(r.sku), unit: String(r.unit),
+        totalQty: Number(r.totalQty),
+        lastSaleAt: r.lastSaleAt ? new Date(Number(r.lastSaleAt)).toISOString() : null,
+      }))
+      return {
+        days, cutoff,
+        deadStock: mapped.filter(m => m.lastSaleAt === null),
+        slowMovers: mapped.filter(m => m.lastSaleAt !== null),
+      }
+    },
+
+    /** Daily cash closing: payments + refunds by method, expected cash, sale list. */
+    dailyClosing: async (
+      ctx: AuthContext,
+      opts: { date?: unknown; cashierId?: number },
+    ): Promise<Record<string, unknown>> => {
+      const dateStr = typeof opts.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(opts.date) ? opts.date : new Date().toISOString().slice(0, 10)
+      const dayStart = new Date(`${dateStr}T00:00:00`).getTime()
+      const dayEnd = dayStart + 86400000
+      const scope = await saleScopeSql(ctx)
+      const emptyDate = {
+        date: dateStr,
+        paymentsByMethod: [], refundsByMethod: [], expectedCash: 0,
+        sales: [], refunds: [], totals: { saleCount: 0, revenue: 0, avgSale: 0, discountTotal: 0, taxTotal: 0, collected: 0, outstanding: 0, refunds: 0 },
+      }
+      if (scope.sql === '1=0') return emptyDate
+      const cashierSql = opts.cashierId ? 'AND S.cashierId = ?' : ''
+      const cashierParams = opts.cashierId ? [Number(opts.cashierId)] : []
+      const payRows = await dbAll<Record<string, unknown>>(
+        `SELECT SP.method, COUNT(*) AS cnt, COALESCE(SUM(SP.amount),0) AS total
+        FROM SalePayment SP JOIN Sale S ON S.id = SP.saleId
+        WHERE SP.paidAt >= ? AND SP.paidAt < ? AND S.status != 'voided' AND ${scope.sql} ${cashierSql}
+        GROUP BY SP.method ORDER BY SP.method`,
+        [dayStart, dayEnd, ...scope.params, ...cashierParams],
+      )
+      const retRows = await dbAll<Record<string, unknown>>(
+        `SELECT R.refundMethod, COUNT(*) AS cnt,
+          COALESCE(SUM(R.refundAmount),0) AS refunded,
+          COALESCE(SUM(R.refundAmount - R.appliedToBalance),0) AS cashOut
+        FROM SaleReturn R JOIN Sale S ON S.id = R.saleId
+        WHERE R.returnedAt >= ? AND R.returnedAt < ? AND S.status != 'voided' AND ${scope.sql} ${cashierSql}
+        GROUP BY R.refundMethod ORDER BY R.refundMethod`,
+        [dayStart, dayEnd, ...scope.params, ...cashierParams],
+      )
+      const saleRows = await dbAll<Record<string, unknown>>(
+        `SELECT S.id, S.saleCode, S.total, S.amountPaid, S.balanceDue, S.discountAmount, S.taxAmount, S.subtotal, S.status, S.customerName, S.createdAt,
+          U.fullName AS cashierName, W.name AS warehouseName
+        FROM Sale S
+        LEFT JOIN User U ON U.id = S.cashierId
+        LEFT JOIN Warehouse W ON W.id = S.warehouseId
+        WHERE S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql} ${cashierSql}
+        ORDER BY S.id ASC`,
+        [dayStart, dayEnd, ...scope.params, ...cashierParams],
+      )
+      const refundsList = await dbAll<Record<string, unknown>>(
+        `SELECT R.id, R.quantity, R.refundAmount, R.refundMethod, R.reason, R.restock, R.returnedAt,
+          P.name AS productName, S.saleCode, U.fullName AS cashierName
+        FROM SaleReturn R
+        JOIN SaleItem I ON I.id = R.saleItemId
+        JOIN Product P ON P.id = I.productId
+        JOIN Sale S ON S.id = R.saleId
+        LEFT JOIN User U ON U.id = S.cashierId
+        WHERE R.returnedAt >= ? AND R.returnedAt < ? AND S.status != 'voided' AND ${scope.sql} ${cashierSql}
+        ORDER BY R.id ASC LIMIT 500`,
+        [dayStart, dayEnd, ...scope.params, ...cashierParams],
+      )
+      const paymentsByMethod = payRows.map(r => ({ method: String(r.method), count: Number(r.cnt), total: round2(Number(r.total)) }))
+      const refundsByMethod = retRows.map(r => ({ method: String(r.refundMethod), count: Number(r.cnt), refunded: round2(Number(r.refunded)), cashOut: round2(Number(r.cashOut)) }))
+      const cashIn = paymentsByMethod.find(p => p.method === 'cash')?.total ?? 0
+      const cashOut = refundsByMethod.find(p => p.method === 'cash')?.cashOut ?? 0
+      const revenue = round2(saleRows.filter(r => r.status !== 'voided').reduce((s, r) => s + Number(r.total), 0))
+      const activeSales = saleRows.filter(r => r.status !== 'voided')
+      const saleCount = activeSales.length
+      return {
+        date: dateStr,
+        paymentsByMethod, refundsByMethod,
+        expectedCash: round2(cashIn - cashOut),
+        sales: saleRows.map(r => ({
+          id: Number(r.id), saleCode: String(r.saleCode),
+          subtotal: round2(Number(r.subtotal)), discountAmount: round2(Number(r.discountAmount)),
+          taxAmount: round2(Number(r.taxAmount)), total: round2(Number(r.total)),
+          amountPaid: round2(Number(r.amountPaid)), balanceDue: round2(Number(r.balanceDue)),
+          status: String(r.status), customerName: String(r.customerName ?? ''),
+          cashierName: r.cashierName ? String(r.cashierName) : null,
+          warehouseName: r.warehouseName ? String(r.warehouseName) : null,
+          createdAt: new Date(Number(r.createdAt)).toISOString(),
+        })),
+        refunds: refundsList.map(r => ({
+          id: Number(r.id), saleCode: String(r.saleCode), productName: String(r.productName),
+          quantity: Number(r.quantity), refundAmount: round2(Number(r.refundAmount)),
+          refundMethod: String(r.refundMethod), reason: String(r.reason ?? ''),
+          restock: !!r.restock,
+          cashierName: r.cashierName ? String(r.cashierName) : null,
+          returnedAt: new Date(Number(r.returnedAt)).toISOString(),
+        })),
+        totals: {
+          saleCount,
+          revenue,
+          avgSale: saleCount > 0 ? round2(revenue / saleCount) : 0,
+          discountTotal: round2(activeSales.reduce((s, r) => s + Number(r.discountAmount), 0)),
+          taxTotal: round2(activeSales.reduce((s, r) => s + Number(r.taxAmount), 0)),
+          collected: round2(activeSales.reduce((s, r) => s + Number(r.amountPaid), 0)),
+          outstanding: round2(activeSales.reduce((s, r) => s + Number(r.balanceDue), 0)),
+          refunds: round2(refundsList.reduce((s, r) => s + Number(r.refundAmount), 0)),
+        },
+      }
+    },
+
+    /** Payments by method over a range (with per-day matrix for charts). */
+    payments: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown },
+    ): Promise<Record<string, unknown>> => {
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { from, to, byMethod: [], byDay: [], totals: { collected: 0, refunds: 0, net: 0 } }
+      const payRows = await dbAll<Record<string, unknown>>(
+        `SELECT SP.method, COUNT(*) AS cnt, COALESCE(SUM(SP.amount),0) AS total
+        FROM SalePayment SP JOIN Sale S ON S.id = SP.saleId
+        WHERE SP.paidAt >= ? AND SP.paidAt < ? AND S.status != 'voided' AND ${scope.sql}
+        GROUP BY SP.method ORDER BY SP.method`,
+        [from, to, ...scope.params],
+      )
+      const retRows = await dbAll<Record<string, unknown>>(
+        `SELECT R.refundMethod AS method, COUNT(*) AS cnt,
+          COALESCE(SUM(R.refundAmount - R.appliedToBalance),0) AS cashOut
+        FROM SaleReturn R JOIN Sale S ON S.id = R.saleId
+        WHERE R.returnedAt >= ? AND R.returnedAt < ? AND S.status != 'voided' AND ${scope.sql}
+        GROUP BY R.refundMethod ORDER BY R.refundMethod`,
+        [from, to, ...scope.params],
+      )
+      const payMap = new Map(payRows.map(r => [String(r.method), { count: Number(r.cnt), total: round2(Number(r.total)) }]))
+      for (const r of retRows) {
+        const m = String(r.method)
+        const cur = payMap.get(m) ?? { count: 0, total: 0 }
+        cur.count += Number(r.cnt)
+        payMap.set(m, cur)
+      }
+      const byMethod = Array.from(payMap.entries()).map(([method, v]) => ({ method, ...v }))
+      const dayRows = await dbAll<Record<string, unknown>>(
+        `SELECT DATE_FORMAT(FROM_UNIXTIME(SP.paidAt / 1000), '%Y-%m-%d') AS day, SP.method,
+          COALESCE(SUM(SP.amount),0) AS total
+        FROM SalePayment SP JOIN Sale S ON S.id = SP.saleId
+        WHERE SP.paidAt >= ? AND SP.paidAt < ? AND S.status != 'voided' AND ${scope.sql}
+        GROUP BY day, SP.method ORDER BY day ASC`,
+        [from, to, ...scope.params],
+      )
+      const collected = round2(byMethod.reduce((s, m) => s + m.total, 0))
+      const refunds = round2(retRows.reduce((s, r) => s + Number(r.cashOut), 0))
+      return {
+        from, to, byMethod,
+        byDay: dayRows.map(r => ({ day: String(r.day), method: String(r.method), total: round2(Number(r.total)) })),
+        totals: { collected, refunds, net: round2(collected - refunds) },
+      }
+    },
+
+    /** Customer debts (outstanding balances on credit sales). */
+    customerDebts: async (ctx: AuthContext): Promise<Record<string, unknown>> => {
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { customers: [], totalOutstanding: 0 }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT C.id, C.name, C.phone, C.email,
+          COUNT(S.id) AS creditSaleCount,
+          COALESCE(SUM(S.balanceDue),0) AS debt,
+          MAX(S.createdAt) AS newestDebtAt
+        FROM Customer C
+        JOIN Sale S ON S.customerId = C.id
+        WHERE S.status IN ('partial','unpaid') AND S.balanceDue > 0 AND ${scope.sql}
+        GROUP BY C.id, C.name, C.phone, C.email
+        ORDER BY debt DESC`,
+        scope.params,
+      )
+      const customers = rows.map(r => ({
+        customerId: Number(r.id), name: String(r.name), phone: String(r.phone ?? ''), email: String(r.email ?? ''),
+        creditSaleCount: Number(r.creditSaleCount), debt: round2(Number(r.debt)),
+        newestDebtAt: r.newestDebtAt ? new Date(Number(r.newestDebtAt)).toISOString() : null,
+      }))
+      return {
+        customers,
+        totalOutstanding: round2(customers.reduce((s, c) => s + c.debt, 0)),
+      }
+    },
+
+    /** Returns report: list + aggregates by reason/method over a range. */
+    returns: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown },
+    ): Promise<Record<string, unknown>> => {
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { from, to, list: [], byReason: [], byMethod: [], totals: { count: 0, refunded: 0, qtyReturned: 0, restockedQty: 0 } }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT R.id, R.saleId, R.quantity, R.unitPrice, R.refundAmount, R.restock, R.reason, R.refundMethod,
+          R.appliedToBalance, R.returnedAt, R.notes,
+          P.name AS productName, P.sku AS productSku, S.saleCode, S.customerName,
+          U.fullName AS cashierName
+        FROM SaleReturn R
+        JOIN SaleItem I ON I.id = R.saleItemId
+        JOIN Product P ON P.id = I.productId
+        JOIN Sale S ON S.id = R.saleId
+        LEFT JOIN User U ON U.id = S.cashierId
+        WHERE R.returnedAt >= ? AND R.returnedAt < ? AND S.status != 'voided' AND ${scope.sql}
+        ORDER BY R.returnedAt DESC LIMIT 1000`,
+        [from, to, ...scope.params],
+      )
+      const list = rows.map(r => ({
+        id: Number(r.id), saleId: Number(r.saleId), saleCode: String(r.saleCode),
+        productName: String(r.productName), productSku: String(r.productSku),
+        quantity: Number(r.quantity), unitPrice: round2(Number(r.unitPrice)),
+        refundAmount: round2(Number(r.refundAmount)), restock: !!r.restock,
+        reason: String(r.reason ?? ''), refundMethod: String(r.refundMethod),
+        appliedToBalance: round2(Number(r.appliedToBalance)),
+        customerName: String(r.customerName ?? ''),
+        cashierName: r.cashierName ? String(r.cashierName) : null,
+        notes: String(r.notes ?? ''),
+        returnedAt: new Date(Number(r.returnedAt)).toISOString(),
+      }))
+      const byReason = new Map<string, { count: number; refunded: number; qty: number }>()
+      const byMethod = new Map<string, { count: number; refunded: number }>()
+      for (const r of list) {
+        const reason = byReason.get(r.reason) ?? { count: 0, refunded: 0, qty: 0 }
+        reason.count++; reason.refunded = round2(reason.refunded + r.refundAmount); reason.qty += r.quantity
+        byReason.set(r.reason, reason)
+        const method = byMethod.get(r.refundMethod) ?? { count: 0, refunded: 0 }
+        method.count++; method.refunded = round2(method.refunded + r.refundAmount)
+        byMethod.set(r.refundMethod, method)
+      }
+      return {
+        from, to, list,
+        byReason: Array.from(byReason.entries()).map(([reason, v]) => ({ reason, ...v })),
+        byMethod: Array.from(byMethod.entries()).map(([method, v]) => ({ method, ...v })),
+        totals: {
+          count: list.length,
+          refunded: round2(list.reduce((s, r) => s + r.refundAmount, 0)),
+          qtyReturned: list.reduce((s, r) => s + r.quantity, 0),
+          restockedQty: list.filter(r => r.restock).reduce((s, r) => s + r.quantity, 0),
+        },
+      }
+    },
+
+    /** Sales by cashier over a range. */
+    byCashier: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown },
+    ): Promise<Record<string, unknown>> => {
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { from, to, rows: [] }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT S.cashierId, U.fullName AS cashierName, U.username AS cashierUsername,
+          COUNT(*) AS saleCount,
+          COALESCE(SUM(S.total),0) AS revenue,
+          COALESCE(AVG(S.total),0) AS avgSale,
+          COALESCE(SUM(S.discountAmount),0) AS discounts,
+          COALESCE(SUM(S.balanceDue),0) AS outstanding,
+          COALESCE(SUM(S.refundedAmount),0) AS refunded
+        FROM Sale S
+        LEFT JOIN User U ON U.id = S.cashierId
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY S.cashierId, U.fullName, U.username
+        ORDER BY revenue DESC`,
+        [from, to, ...scope.params],
+      )
+      return {
+        from, to,
+        rows: rows.map(r => ({
+          cashierId: r.cashierId === null ? null : Number(r.cashierId),
+          cashierName: r.cashierName ? String(r.cashierName) : 'Unknown',
+          cashierUsername: r.cashierUsername ? String(r.cashierUsername) : null,
+          saleCount: Number(r.saleCount), revenue: round2(Number(r.revenue)),
+          avgSale: round2(Number(r.avgSale)), discounts: round2(Number(r.discounts)),
+          outstanding: round2(Number(r.outstanding)), refunded: round2(Number(r.refunded)),
+        })),
+      }
+    },
+
+    /** Sales by customer over a range. */
+    byCustomer: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown },
+    ): Promise<Record<string, unknown>> => {
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx)
+      if (scope.sql === '1=0') return { from, to, rows: [] }
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT S.customerId, C.name AS customerName, C.phone AS customerPhone,
+          COUNT(*) AS saleCount,
+          COALESCE(SUM(S.total),0) AS revenue,
+          COALESCE(AVG(S.total),0) AS avgSale,
+          COALESCE(SUM(S.balanceDue),0) AS outstanding,
+          COALESCE(SUM(S.refundedAmount),0) AS refunded
+        FROM Sale S
+        LEFT JOIN Customer C ON C.id = S.customerId
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY S.customerId, C.name, C.phone
+        ORDER BY revenue DESC
+        LIMIT 500`,
+        [from, to, ...scope.params],
+      )
+      return {
+        from, to,
+        rows: rows.map(r => ({
+          customerId: r.customerId === null ? null : Number(r.customerId),
+          customerName: r.customerName ? String(r.customerName) : String(r.customerPhone ?? ''),
+          customerPhone: r.customerPhone ? String(r.customerPhone) : null,
+          saleCount: Number(r.saleCount), revenue: round2(Number(r.revenue)),
+          avgSale: round2(Number(r.avgSale)), outstanding: round2(Number(r.outstanding)),
+          refunded: round2(Number(r.refunded)),
+        })),
+      }
     },
   },
 }

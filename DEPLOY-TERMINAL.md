@@ -226,6 +226,7 @@ version keeps working against a newer schema (safe rollback).
 | `PROD_DATABASE_URL is not set` | You forgot the exports before `nohup` → repeat step 5 (stop app first) |
 | `ECONNREFUSED 127.0.0.1:3306` | MySQL down or DB doesn't exist → cPanel → MySQL Databases, re-check the wizard (step 1) |
 | `ER_ACCESS_DENIED_ERROR` | Wrong DB user/pass → use the DB user from step 1 with ALL PRIVILEGES, not your cPanel login |
+| `Server requested authentication using caching_sha2_password…` | MySQL 8/9 host with sha2 auth over a non-TLS connection → also `export MYSQL_ALLOW_PUBLIC_KEY=true` before `nohup` (cPanel MariaDB hosts never need this) |
 | `ER_BAD_DB_ERROR: Unknown database` | DB name wrong → it gets the `cpuser_` prefix automatically, re-check step 1 |
 | `500s` with `ER_TOO_MANY_USER_CONNECTIONS` | Pool too big for shared hosting → keep `MYSQL_POOL_SIZE=5` (guide §16) |
 | Install dies with CloudLinux `AttributeError: 'NoneType'` | A native/dev-only dep is in `package.json` → must not happen with this archive (mysql2 is pure JS); re-extract a clean copy |

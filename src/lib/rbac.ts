@@ -74,6 +74,12 @@ export type Permission =
   | 'audit:view'
   // Dashboard
   | 'dashboard:view'
+  // Sales (POS)
+  | 'sales:view' | 'sales:create' | 'sales:edit' | 'sales:delete'
+  // Customers
+  | 'customers:view' | 'customers:create' | 'customers:edit' | 'customers:delete'
+  // Reports
+  | 'reports:view'
 
 // ─── Permission Groups (for UI display) ──────────────────────
 
@@ -238,6 +244,9 @@ export const ALL_NAV_ITEMS: NavItem[] = [
   { key: 'stock', label: 'Stock', icon: 'Box', href: '/stock', permission: 'stock:view' },
   { key: 'orders', label: 'Orders', icon: 'ShoppingCart', href: '/orders', permission: 'orders:view' },
   { key: 'suppliers', label: 'Suppliers', icon: 'Truck', href: '/suppliers', permission: 'suppliers:view' },
+  { key: 'sales', label: 'Sales', icon: 'ShoppingBag', href: '/sales', permission: 'sales:view' },
+  { key: 'customers', label: 'Customers', icon: 'Contact', href: '/customers', permission: 'customers:view' },
+  { key: 'reports', label: 'Reports', icon: 'BarChart3', href: '/reports', permission: 'reports:view' },
   { key: 'permissions', label: 'Permission Manager', icon: 'ShieldCheck', href: '/permissions', permission: 'permissions:view' },
   { key: 'audit', label: 'Audit Log', icon: 'Shield', href: '/audit', permission: 'audit:view' },
 ]
