@@ -52,6 +52,8 @@ async function dropAll() {
     multipleStatements: false,
   })
   const tables = [
+    // Sales module first (children before parents)
+    'SaleReturn', 'SalePayment', 'SaleItem', 'Sale', 'Customer',
     'AttachmentMeta', 'Attachment', 'Feature', 'AuditLog', 'NonReturnable',
     'NonReturnableRecorder', 'Return', 'ReturnRecorder', 'StockOutItem',
     'StockOutRecorder', 'StockInItem', 'StockInRecorder', 'OrderItem', 'Order',
