@@ -23,7 +23,7 @@
  *   SaleItem.unitCost, so profit figures are accurate.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
@@ -38,6 +38,7 @@ import {
   ShoppingBag, Plus, Trash2, Search, Loader2, Printer, ChevronDown, Banknote, CreditCard,
   Landmark, Smartphone, Coins, Undo2, Ban, Receipt, Percent, TrendingUp, TrendingDown,
   Users as UsersIcon, Contact, AlertTriangle, CheckCircle2, Wallet, BarChart3, Package, PackageX,
+  ChevronRight, FileText, Pencil,
 } from 'lucide-react'
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid,
@@ -78,6 +79,8 @@ const saleStatusBadge = (status: string) => {
 }
 
 const PER_PAGE = 10
+/** Items per page inside an expanded history card (mirrors the stock-out list). */
+const SALE_ITEMS_PER_PAGE = 5
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
 
 // ─── Types (mirror the API responses) ────────────────────────
@@ -103,6 +106,16 @@ interface SaleRet {
   refundAmount: number; restock: boolean; reason: string; refundMethod: string
   appliedToBalance: number; notes: string; returnedAt: string
 }
+interface TaxCfg {
+  id: number; enterpriseId: number; taxKey: string; nameEn: string; nameAm: string
+  category: 'direct' | 'indirect'; description: string; rate: number
+  rateMode: 'flat' | 'progressive'; bandsJson: string | null; appliesToSale: boolean
+  sortOrder: number; isEnabled: boolean; createdAt: string; updatedAt: string
+}
+interface SaleTaxRow {
+  id: number; saleId: number; taxKey: string; nameEn: string; nameAm: string
+  category: string; rate: number; base: number; amount: number; createdAt?: string
+}
 interface Sale {
   id: number; enterpriseId: number; warehouseId: number; saleCode: string
   cashierId: number | null; customerId: number | null; customerName: string
@@ -112,7 +125,7 @@ interface Sale {
   warehouse?: { id: number; name: string } | null
   cashier?: { id: number; fullName: string; username: string } | null
   customer?: { id: number; name: string; phone: string } | null
-  items?: SaleItem[]; payments?: SalePay[]; returns?: SaleRet[]
+  items?: SaleItem[]; payments?: SalePay[]; returns?: SaleRet[]; taxes?: SaleTaxRow[]
 }
 
 // ─── Receipt printing (opens a printable window, mirrors the stock-out print) ──
@@ -129,6 +142,10 @@ function printReceipt(sale: Sale) {
     <tr><td>${methodLabel(p.method)}</td><td style="text-align:right">${money(p.amount)}</td></tr>`).join('')
   const rets = (sale.returns || []).map(r => `
     <tr><td>Return: ${r.quantity} × item #${r.saleItemId} (${r.reason})</td><td style="text-align:right">-${money(r.refundAmount)}</td></tr>`).join('')
+  const taxRows = (sale.taxes || []).map(t => `
+    <tr><td class="muted">${t.nameEn} (${t.nameAm}) — ${t.rate}%</td><td style="text-align:right">${money(t.amount)}</td></tr>`).join('')
+  const legacyTaxRow = !(sale.taxes || []).length && sale.taxRate > 0
+    ? `<tr><td class="muted">Tax (${sale.taxRate}%)</td><td style="text-align:right">${money(sale.taxAmount)}</td></tr>` : ''
   w.document.write(`<!doctype html><html><head><title>${sale.saleCode}</title><style>
     body{font-family:ui-monospace,monospace;font-size:12px;padding:14px;color:#111}
     h1{font-size:15px;margin:0 0 2px} .muted{color:#555;font-size:11px}
@@ -144,7 +161,8 @@ function printReceipt(sale: Sale) {
     <table>
       <tr><td class="muted">Subtotal</td><td style="text-align:right">${money(sale.subtotal)}</td></tr>
       <tr><td class="muted">Discount</td><td style="text-align:right">-${money(sale.discountAmount)}</td></tr>
-      <tr><td class="muted">Tax (${sale.taxRate}%)</td><td style="text-align:right">${money(sale.taxAmount)}</td></tr>
+      ${taxRows}
+      ${legacyTaxRow}
       <tr class="tot"><td>TOTAL</td><td style="text-align:right">${money(sale.total)}</td></tr>
       ${pays}
       <tr><td class="muted">Paid</td><td style="text-align:right">${money(sale.amountPaid)}</td></tr>
@@ -169,10 +187,23 @@ function useSalesData() {
   const [users, setUsers] = useState<Usr[]>([])
   const [customers, setCustomers] = useState<Cust[]>([])
   const [sales, setSales] = useState<Sale[]>([])
+  const [taxes, setTaxes] = useState<TaxCfg[]>([])
   const [loading, setLoading] = useState(true)
+  const taxEidRef = useRef<number | null>(null)
 
   const stockOf = useCallback((productId: number, warehouseId: number) =>
     stock.find(s => s.productId === productId && s.warehouseId === warehouseId)?.quantity ?? 0, [stock])
+
+  /** Load the enterprise's Ethiopian tax configs (ታክስ). For super_admin an
+   *  explicit eid switches the viewed enterprise (remembered for later reloads). */
+  const loadTaxes = useCallback(async (eid?: number) => {
+    const e = eid ?? taxEidRef.current ?? undefined
+    try {
+      const t = await apiFetch<TaxCfg[]>(`/taxes${e ? `?eid=${e}` : ''}`)
+      setTaxes(Array.isArray(t) ? t : [])
+      if (eid !== undefined) taxEidRef.current = eid
+    } catch { /* keep the previously loaded list */ }
+  }, [])
 
   const load = useCallback(async (opts?: { salesOnly?: boolean; baseOnly?: boolean }) => {
     const h = { 'Content-Type': 'application/json', ...useAuthStore.getState().getAuthHeaders() }
@@ -197,13 +228,14 @@ function useSalesData() {
     setStock(Array.isArray(st) ? st : [])
     setUsers(Array.isArray(u) ? u : [])
     setCustomers(Array.isArray(c) ? c : [])
+    loadTaxes()
     setLoading(false)
-  }, [])
+  }, [loadTaxes])
 
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load() }, [auth.isLoggedIn, auth.userId])
 
-  return { auth, warehouses, products, stock, users, customers, sales, loading, load, stockOf, setSales }
+  return { auth, warehouses, products, stock, users, customers, sales, taxes, loading, load, loadTaxes, stockOf, setSales }
 }
 
 // ─── Sale detail modal (receipt + items + payments + returns + actions) ─────
@@ -308,7 +340,14 @@ function SaleDetailModal({
           <CardContent className="space-y-1.5 text-xs">
             <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(s.subtotal)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(s.discountAmount)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">Tax ({s.taxRate}%)</span><span>{money(s.taxAmount)}</span></div>
+            {(s.taxes || []).map(t => (
+              <div key={t.id} className="flex justify-between" title={t.nameAm}>
+                <span className="text-muted-foreground truncate">{t.nameEn} ({t.rate}%)</span><span>{money(t.amount)}</span>
+              </div>
+            ))}
+            {!(s.taxes || []).length && s.taxRate > 0 && (
+              <div className="flex justify-between"><span className="text-muted-foreground">Tax ({s.taxRate}%)</span><span>{money(s.taxAmount)}</span></div>
+            )}
             <div className="flex justify-between border-t pt-1.5 font-semibold text-sm"><span>Total</span><span>{money(s.total)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span className="text-emerald-600">{money(s.amountPaid)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">Balance due</span><span className={s.balanceDue > 0 ? 'font-semibold text-amber-600' : ''}>{money(s.balanceDue)}</span></div>
@@ -325,8 +364,9 @@ function SaleDetailModal({
 // ─── POS (New Sale) ──────────────────────────────────────────
 
 function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
-  const { auth, warehouses, products, customers, load, stockOf } = d
+  const { auth, warehouses, products, customers, load, stockOf, taxes, loadTaxes } = d
   const canCreate = hasPermission(auth.role as any, 'sales:create' as Permission)
+  const isSuper = auth.role === 'super_admin'
 
   const [whId, setWhId] = useState<string>('')
   const [search, setSearch] = useState('')
@@ -336,7 +376,9 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const [customerId, setCustomerId] = useState<string>('')
   const [walkInName, setWalkInName] = useState('')
   const [saleDiscount, setSaleDiscount] = useState('0')
-  const [taxRate, setTaxRate] = useState('0')
+  /** Per-sale tax engine (ታክስ): taxKey → { on, rate-as-string } — re-synced
+   *  from the applicable TaxConfigs whenever the tax list / warehouse changes. */
+  const [taxSel, setTaxSel] = useState<Record<string, { on: boolean; rate: string }>>({})
   const [notes, setNotes] = useState('')
   const [payments, setPayments] = useState<Array<{ method: string; amount: string; reference: string }>>([])
   const [submitting, setSubmitting] = useState(false)
@@ -347,6 +389,39 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
     ? String((auth.warehouseId && warehouses.find(w => w.id === auth.warehouseId) || warehouses[0]).id)
     : '')
   const wid = parseInt(effWhId, 10) || 0
+  const wh = warehouses.find(w => w.id === wid)
+
+  // Taxes applicable at POS for the selected warehouse: enabled + flagged for
+  // POS; for super_admin the warehouse choice determines the enterprise.
+  const whEnterpriseId = wh?.enterpriseId
+  const applicable = useMemo(() => {
+    const list = taxes.filter(t => t.isEnabled && t.appliesToSale)
+    if (isSuper && whEnterpriseId) return list.filter(t => t.enterpriseId === whEnterpriseId)
+    return list
+  }, [taxes, isSuper, whEnterpriseId])
+
+  // super_admin: when the selected warehouse belongs to another enterprise,
+  // reload that enterprise's tax config (once per warehouse change).
+  const lastTaxEidRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!isSuper || !wh) return
+    const loadedEid = taxes.length ? taxes[0].enterpriseId : undefined
+    if (loadedEid !== undefined && loadedEid !== wh.enterpriseId && lastTaxEidRef.current !== wh.enterpriseId) {
+      lastTaxEidRef.current = wh.enterpriseId
+      loadTaxes(wh.enterpriseId)
+    }
+  }, [isSuper, wh, taxes, loadTaxes])
+
+  // (Re)initialize the per-sale toggles + rate overrides whenever the
+  // applicable tax set changes (list load, warehouse / enterprise switch).
+  const appKey = applicable.map(t => `${t.taxKey}:${t.rate}`).join('|')
+  useEffect(() => {
+    const init: Record<string, { on: boolean; rate: string }> = {}
+    for (const t of applicable) init[t.taxKey] = { on: true, rate: String(t.rate) }
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setTaxSel(init)
+  }, [appKey])
+
   const inThisWh = useMemo(() => {
     const q = search.trim().toLowerCase()
     return products.filter(p => {
@@ -385,12 +460,26 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
     return { ...x, discount: Math.max(0, Math.min(round2(disc), max)) }
   }))
   const removeFromCart = (productId: number) => setCart(c => c.filter(x => x.productId !== productId))
-  const clearCart = () => { setCart([]); setPayments([]); setSaleDiscount('0'); setTaxRate('0'); setNotes(''); setCustomerId(''); setWalkInName('') }
+  const clearCart = () => {
+    setCart([]); setPayments([]); setSaleDiscount('0'); setNotes(''); setCustomerId(''); setWalkInName('')
+    const init: Record<string, { on: boolean; rate: string }> = {}
+    for (const t of applicable) init[t.taxKey] = { on: true, rate: String(t.rate) }
+    setTaxSel(init)
+  }
 
   const subtotal = round2(cart.reduce((s, c) => s + c.unitPrice * c.quantity - c.discount, 0))
   const disc = Math.max(0, Math.min(round2(Number(saleDiscount) || 0), subtotal))
-  const tax = round2((subtotal - disc) * (Math.max(0, Number(taxRate) || 0)) / 100)
-  const total = round2(subtotal - disc + tax)
+  const taxBase = Math.max(0, round2(subtotal - disc))
+  const appliedRows = applicable
+    .map(cfg => {
+      const sel = taxSel[cfg.taxKey]
+      const rate = Math.max(0, Math.min(100, Number(sel?.rate) || 0))
+      const on = !!sel?.on && rate > 0
+      return { cfg, on, rate, amount: on ? round2(taxBase * rate / 100) : 0 }
+    })
+    .filter(r => r.on)
+  const tax = round2(appliedRows.reduce((s, r) => s + r.amount, 0))
+  const total = round2(taxBase + tax)
   const paid = round2(payments.reduce((s, p) => s + (Number(p.amount) || 0), 0))
   const change = round2(Math.max(0, paid - total))
   const balance = round2(Math.max(0, total - paid))
@@ -407,7 +496,7 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
       customerId: customerId ? parseInt(customerId, 10) : null,
       customerName: cust ? undefined : (walkInName || undefined),
       discountAmount: disc,
-      taxRate: Math.max(0, Number(taxRate) || 0),
+      taxes: appliedRows.map(r => ({ taxKey: r.cfg.taxKey, rate: r.rate })),
       payments: payments
         .map(p => ({ method: p.method, amount: round2(Number(p.amount) || 0), reference: p.reference || null }))
         .filter(p => p.amount > 0),
@@ -492,11 +581,37 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">Walk-in name (optional)</Label>
               <Input value={walkInName} onChange={e => setWalkInName(e.target.value)} placeholder="e.g. Jane" className="h-8 text-xs" disabled={!!customerId} /></div>
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <div><Label className="text-[10px] text-muted-foreground flex items-center gap-1"><Percent className="w-3 h-3" />Sale discount</Label>
-              <Input type="number" step="0.01" value={saleDiscount} onChange={e => setSaleDiscount(e.target.value)} className="h-8 text-xs" /></div>
-            <div><Label className="text-[10px] text-muted-foreground">Tax rate %</Label>
-              <Input type="number" step="0.01" value={taxRate} onChange={e => setTaxRate(e.target.value)} className="h-8 text-xs" /></div>
+          <div>
+            <Label className="text-[10px] text-muted-foreground flex items-center gap-1"><Percent className="w-3 h-3" />Sale discount</Label>
+            <Input type="number" step="0.01" value={saleDiscount} onChange={e => setSaleDiscount(e.target.value)} className="h-8 text-xs" />
+          </div>
+
+          {/* Per-sale taxes (ታክስ) — the enabled & POS-applicable Ethiopian taxes */}
+          <div className="border rounded-md p-2 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <Label className="text-[10px] text-muted-foreground">Taxes (ታክስ)</Label>
+              {applicable.length > 0 && <span className="text-[9px] text-muted-foreground">{appliedRows.length} of {applicable.length} applied</span>}
+            </div>
+            {applicable.map(t => {
+              const sel = taxSel[t.taxKey] || { on: false, rate: String(t.rate) }
+              const r = Math.max(0, Math.min(100, Number(sel.rate) || 0))
+              const amt = sel.on && r > 0 ? round2(taxBase * r / 100) : 0
+              return (
+                <div key={t.id} className="flex items-center gap-1.5">
+                  <Switch checked={sel.on} title={`${t.nameEn} — ${t.nameAm}`}
+                    onCheckedChange={v => setTaxSel(s => ({ ...s, [t.taxKey]: { ...(s[t.taxKey] || { rate: String(t.rate) }), on: v } }))} />
+                  <div className="flex-1 min-w-0" title={`${t.nameEn} — ${t.nameAm}`}>
+                    <div className="text-[11px] font-semibold leading-tight truncate">{t.nameEn}</div>
+                    <div className="text-[9px] text-muted-foreground truncate">{t.nameAm}</div>
+                  </div>
+                  <Input type="number" step="0.01" min="0" max="100" value={sel.rate} disabled={!sel.on} title="Rate % for this sale"
+                    onChange={e => setTaxSel(s => ({ ...s, [t.taxKey]: { ...(s[t.taxKey] || { on: true }), rate: e.target.value } }))}
+                    className="h-7 w-14 text-xs px-1" />
+                  <span className="text-right text-[11px] font-medium w-14 shrink-0" title="Tax amount">{money(amt)}</span>
+                </div>
+              )
+            })}
+            {!applicable.length && <div className="text-[10px] text-muted-foreground">No taxes enabled for POS — manage them in Tax Center.</div>}
           </div>
 
           {/* Payments */}
@@ -541,7 +656,11 @@ function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
           <div className="border rounded-md p-2.5 space-y-1 text-xs bg-muted/30">
             <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(subtotal)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(disc)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">Tax</span><span>{money(tax)}</span></div>
+            {appliedRows.map(r => (
+              <div key={`tot-${r.cfg.taxKey}`} className="flex justify-between" title={r.cfg.nameAm}>
+                <span className="text-muted-foreground truncate">{r.cfg.nameEn} ({r.rate}%)</span><span>{money(r.amount)}</span>
+              </div>
+            ))}
             <div className="flex justify-between text-sm font-bold border-t pt-1"><span>Total</span><span className="text-emerald-700 dark:text-emerald-400">{money(total)}</span></div>
             <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span>{money(paid)}</span></div>
             {change > 0 && <div className="flex justify-between text-emerald-600 font-semibold"><span>Change due</span><span>{money(change)}</span></div>}
@@ -583,6 +702,11 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
   const [page, setPage] = useState(1)
+  // Stock-Out-style expandable card list: one expanded sale at a time, a brief
+  // expanding spinner, and per-sale item pagination (5 items per page).
+  const [expanded, setExpanded] = useState<number | null>(null)
+  const [expandingId, setExpandingId] = useState<number | null>(null)
+  const [itemsPage, setItemsPage] = useState<Record<number, number>>({})
 
   const [detail, setDetail] = useState<Sale | null>(null)
   const [payDlg, setPayDlg] = useState<{ sale: Sale | null; method: string; amount: string; reference: string; submitting: boolean }>({ sale: null, method: 'cash', amount: '', reference: '', submitting: false })
@@ -668,51 +792,134 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
         <FilterField label="To" width="w-36"><Input type="date" value={to} onChange={e => { setTo(e.target.value); setPage(1) }} className="h-7 text-xs w-36" /></FilterField>
       </FilterPanel>
 
-      <div className="hidden sm:block">
-        <Table>
-          <TableHeader><TableRow>
-            <TableHead>Sale</TableHead><TableHead>Date</TableHead><TableHead>Warehouse</TableHead>
-            <TableHead>Customer</TableHead><TableHead>Cashier</TableHead><TableHead className="text-center">Items</TableHead>
-            <TableHead className="text-right">Total</TableHead><TableHead className="text-right">Paid</TableHead>
-            <TableHead className="text-right">Balance</TableHead><TableHead>Status</TableHead><TableHead className="text-right">Actions</TableHead>
-          </TableRow></TableHeader>
-          <TableBody>
-            {paged.map(s => (
-              <TableRow key={s.id} className="cursor-pointer hover:bg-muted/50" onClick={() => openDetail(s)}>
-                <TableCell className="font-mono text-xs font-medium">{s.saleCode}</TableCell>
-                <TableCell className="text-xs text-muted-foreground">{new Date(s.createdAt).toLocaleDateString()}</TableCell>
-                <TableCell className="text-xs">{s.warehouse?.name || '—'}</TableCell>
-                <TableCell className="text-xs">{s.customerName}</TableCell>
-                <TableCell className="text-xs">{s.cashier?.fullName || '—'}</TableCell>
-                <TableCell className="text-center text-xs">{(s.items || []).length}</TableCell>
-                <TableCell className="text-right font-semibold">{money(s.total)}</TableCell>
-                <TableCell className="text-right text-emerald-600 text-xs">{money(s.amountPaid)}</TableCell>
-                <TableCell className={`text-right text-xs ${s.balanceDue > 0 ? 'text-amber-600 font-medium' : 'text-muted-foreground'}`}>{money(s.balanceDue)}</TableCell>
-                <TableCell>{saleStatusBadge(s.status)}</TableCell>
-                <TableCell className="text-right" onClick={e => e.stopPropagation()}>
-                  <div className="flex items-center justify-end gap-1">
-                    {canEdit && s.balanceDue > 0.005 && s.status !== 'voided' && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => openPay(s)}><Wallet className="w-3 h-3" /></Button>}
-                    {canEdit && s.status !== 'voided' && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px]" onClick={() => openReturn(s)}><Undo2 className="w-3 h-3" /></Button>}
-                    {canDelete && s.status !== 'voided' && !(s.returns || []).length && <Button size="sm" variant="outline" className="h-6 px-1.5 text-[10px] text-red-600" onClick={() => voidSale(s)}><Ban className="w-3 h-3" /></Button>}
+      {paged.length === 0 && <div className="text-center text-sm text-muted-foreground py-8">No sales match the filters.</div>}
+      {paged.map(s => { const isExp = expanded === s.id; const isExpanding = expandingId === s.id; const allItems = s.items || []; const itemCount = allItems.length
+        return (<Card key={s.id} className="shadow-sm"><CardContent className="p-2.5">
+          <div className="flex items-center justify-between cursor-pointer" onClick={() => { if (isExp) { setExpanded(null) } else { setExpandingId(s.id); setTimeout(() => { setExpanded(s.id); setExpandingId(null) }, 200) } }}>
+            <div className="flex items-center gap-1.5">{isExpanding ? <Loader2 className="w-3 h-3 animate-spin text-emerald-500" /> : <ChevronRight className={`w-3.5 h-3.5 text-emerald-500 transition-transform ${isExp ? 'rotate-90' : ''}`} />}
+              <div className="flex items-center gap-1.5 flex-wrap"><span className="font-mono text-xs font-semibold">{s.saleCode}</span>{s.customerName && s.customerName !== s.saleCode && <span className="text-xs font-semibold">{s.customerName}</span>}{saleStatusBadge(s.status)}<span className="text-[10px] text-muted-foreground">{itemCount} item{itemCount !== 1 ? 's' : ''}</span></div>
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-xs font-bold">{money(s.total)}</span>
+              <span className="text-[10px] text-muted-foreground">{new Date(s.createdAt).toLocaleDateString()}</span>
+              <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); openDetail(s) }} className="h-5 w-5 p-0 text-emerald-600" title="Receipt details"><Receipt className="w-2.5 h-2.5" /></Button>
+              <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); printReceipt(s) }} className="h-5 w-5 p-0 text-muted-foreground" title="Print receipt"><Printer className="w-2.5 h-2.5" /></Button>
+            </div>
+          </div>
+          {isExp && (<div className="mt-2 space-y-2 border-t pt-2">
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
+              <span className="flex items-center gap-0.5"><Package className="w-2.5 h-2.5" />{s.warehouse?.name || '—'}</span>
+              <span className="flex items-center gap-0.5"><UsersIcon className="w-2.5 h-2.5" />{s.cashier?.fullName || '—'}</span>
+              {s.notes && <span className="flex items-center gap-0.5"><FileText className="w-2.5 h-2.5" />{s.notes}</span>}
+              <span className="flex items-center gap-0.5">{new Date(s.createdAt).toLocaleString()}</span>
+            </div>
+
+            {/* ── Items (mobile: stacked cards / desktop: table), paginated 5/page ── */}
+            {(() => { const totalPages = Math.max(1, Math.ceil(allItems.length / SALE_ITEMS_PER_PAGE)); const pg = Math.min(itemsPage[s.id] || 1, totalPages)
+              const pagedItems = allItems.slice((pg - 1) * SALE_ITEMS_PER_PAGE, pg * SALE_ITEMS_PER_PAGE)
+              const totalQty = allItems.reduce((sum, it) => sum + it.quantity, 0)
+              return (<div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Items ({itemCount}) · Total Qty: {totalQty}</span>
+                </div>
+                {itemCount > 0 ? (<>
+                  {/* Mobile: stacked cards */}
+                  <div className="sm:hidden space-y-1.5">
+                    {pagedItems.map(it => (
+                      <div key={it.id} className="rounded-md border p-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2"><span className="text-[11px] font-medium truncate">{it.product?.name || `#${it.productId}`}</span>{(it.returnedQty || 0) > 0 && <Badge className="bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400 border-0 text-[9px] h-4 shrink-0">Ret {it.returnedQty}</Badge>}</div>
+                        <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[11px]">
+                          <div><span className="text-muted-foreground">Qty: </span><span className="font-mono">{it.quantity}</span> {it.unit}</div>
+                          <div><span className="text-muted-foreground">Price: </span>{money(it.unitPrice)}</div>
+                          <div><span className="text-muted-foreground">Disc: </span>{it.discount ? money(it.discount) : '—'}</div>
+                          <div><span className="text-muted-foreground">Line: </span><span className="font-semibold">{money(it.lineTotal)}</span></div>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                </TableCell>
-              </TableRow>
-            ))}
-            {!paged.length && <TableRow><TableCell colSpan={11} className="text-center text-xs text-muted-foreground py-8">No sales match the filters.</TableCell></TableRow>}
-          </TableBody>
-        </Table>
-      </div>
-      {/* mobile cards */}
-      <div className="sm:hidden space-y-2">
-        {paged.map(s => (
-          <Card key={s.id} className="p-3 cursor-pointer" onClick={() => openDetail(s)}>
-            <div className="flex items-center justify-between"><span className="font-mono text-xs font-bold">{s.saleCode}</span>{saleStatusBadge(s.status)}</div>
-            <div className="text-[11px] text-muted-foreground mt-1">{new Date(s.createdAt).toLocaleString()} · {s.customerName}</div>
-            <div className="flex justify-between items-center mt-2"><span className="text-xs">{(s.items || []).length} item(s)</span><span className="font-bold text-sm">{money(s.total)}</span></div>
-            {s.balanceDue > 0 && <div className="text-[11px] text-amber-600 mt-1">Balance due {money(s.balanceDue)}</div>}
-          </Card>
-        ))}
-      </div>
+                  {/* Desktop: table */}
+                  <div className="hidden sm:block rounded-md border overflow-hidden"><Table><TableHeader><TableRow>
+                    <TableHead className="h-6 text-[10px]">Product</TableHead><TableHead className="h-6 text-[10px] text-right w-14">Qty</TableHead>
+                    <TableHead className="h-6 text-[10px] text-right w-20">Price</TableHead><TableHead className="h-6 text-[10px] text-right w-20">Disc</TableHead>
+                    <TableHead className="h-6 text-[10px] text-right w-24">Line total</TableHead><TableHead className="h-6 text-[10px] text-center w-16">Returned</TableHead>
+                  </TableRow></TableHeader><TableBody>
+                    {pagedItems.map(it => (
+                      <TableRow key={it.id}>
+                        <TableCell className="py-1 text-[11px] font-medium">{it.product?.name || `#${it.productId}`}</TableCell>
+                        <TableCell className="py-1 text-[11px] text-right font-mono">{it.quantity}</TableCell>
+                        <TableCell className="py-1 text-[11px] text-right">{money(it.unitPrice)}</TableCell>
+                        <TableCell className="py-1 text-[11px] text-right text-muted-foreground">{it.discount ? money(it.discount) : '—'}</TableCell>
+                        <TableCell className="py-1 text-[11px] text-right font-medium">{money(it.lineTotal)}</TableCell>
+                        <TableCell className="py-1 text-center">{(it.returnedQty || 0) > 0 ? <Badge className="bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400 border-0 text-[9px] h-4">{it.returnedQty}</Badge> : <span className="text-[10px] text-muted-foreground">—</span>}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody></Table></div>
+                  <Pager page={pg} totalPages={totalPages} onPageChange={p => setItemsPage(m => ({ ...m, [s.id]: p }))} />
+                </>) : <div className="text-[10px] text-muted-foreground text-center py-2">No items</div>}
+              </div>)})()}
+
+            {/* ── Totals ── */}
+            <div className="bg-muted/30 rounded-md p-2.5 space-y-1 text-xs">
+              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(s.subtotal)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(s.discountAmount)}</span></div>
+              {(s.taxes || []).map(t => (
+                <div key={t.id} className="flex justify-between" title={t.nameAm}>
+                  <span className="text-muted-foreground truncate">{t.nameEn} ({t.rate}%)</span><span>{money(t.amount)}</span>
+                </div>
+              ))}
+              {!(s.taxes || []).length && s.taxRate > 0 && (
+                <div className="flex justify-between"><span className="text-muted-foreground">Tax ({s.taxRate}%)</span><span>{money(s.taxAmount)}</span></div>
+              )}
+              <div className="flex justify-between border-t pt-1 font-semibold"><span>Total</span><span>{money(s.total)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span className="text-emerald-600">{money(s.amountPaid)}</span></div>
+              {s.balanceDue > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Balance due</span><span className="text-amber-600 font-semibold">{money(s.balanceDue)}</span></div>}
+              {s.refundedAmount > 0 && <div className="flex justify-between"><span className="text-muted-foreground">Refunded</span><span className="text-red-600">-{money(s.refundedAmount)}</span></div>}
+            </div>
+
+            {/* ── Payments ── */}
+            {!!(s.payments || []).length && (
+              <div>
+                <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Payments ({s.payments!.length})</span>
+                <div className="mt-1 space-y-0.5">
+                  {(s.payments || []).map(p => (
+                    <div key={p.id} className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="flex items-center gap-1 truncate">{methodLabel(p.method)}{p.reference ? <span className="text-muted-foreground">({p.reference})</span> : null}</span>
+                      <span className="flex items-center gap-2 shrink-0"><span className="text-[9px] text-muted-foreground">{new Date(p.paidAt).toLocaleDateString()}</span><span className="font-medium">{money(p.amount)}</span></span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* ── Returns ── */}
+            {!!(s.returns || []).length && (
+              <div>
+                <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Returns ({s.returns!.length})</span>
+                <div className="mt-1 space-y-0.5">
+                  {(s.returns || []).map(r => {
+                    const it = allItems.find(i => i.id === r.saleItemId)
+                    return (
+                      <div key={r.id} className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="truncate">{r.quantity} × {it?.product?.name || `#${r.saleItemId}`} · <span className="text-muted-foreground">{r.reason.replace(/_/g, ' ')}</span>{r.restock && <Badge className="ml-1 bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px] h-4">restocked</Badge>}</span>
+                        <span className="font-medium text-red-600 shrink-0">-{money(r.refundAmount)}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* ── Actions ── */}
+            <div className="flex flex-wrap gap-1.5">
+              <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); printReceipt(s) }} className="h-6 text-[10px] px-1.5"><Printer className="w-2.5 h-2.5 mr-0.5" />Print receipt</Button>
+              <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openDetail(s) }} className="h-6 text-[10px] px-1.5"><Receipt className="w-2.5 h-2.5 mr-0.5" />Receipt</Button>
+              {canEdit && s.balanceDue > 0.005 && s.status !== 'voided' && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openPay(s) }} className="h-6 text-[10px] px-1.5 text-emerald-600 border-emerald-300 dark:border-emerald-700"><Wallet className="w-2.5 h-2.5 mr-0.5" />Add payment</Button>}
+              {canEdit && s.status !== 'voided' && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openReturn(s) }} className="h-6 text-[10px] px-1.5 text-amber-600 border-amber-300 dark:border-amber-700"><Undo2 className="w-2.5 h-2.5 mr-0.5" />Return</Button>}
+              {canDelete && s.status !== 'voided' && !(s.returns || []).length && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); voidSale(s) }} className="h-6 text-[10px] px-1.5 text-red-600 border-red-300 dark:border-red-700"><Ban className="w-2.5 h-2.5 mr-0.5" />Void</Button>}
+            </div>
+          </div>)}
+        </CardContent></Card>)
+      })}
       <Pager page={safePage} totalPages={totalPages} onPageChange={setPage} total={filtered.length} />
 
       <SaleDetailModal sale={detail} open={!!detail} onOpenChange={o => { if (!o) setDetail(null) }}
@@ -1059,7 +1266,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
   return (
     <div className="space-y-3">
       <Tabs value={tab} onValueChange={v => setTab(v as ReportTab)}>
-        <TabsList className="h-9">
+        <TabsList className="flex-wrap h-auto sm:h-9 gap-1 py-1">
           <TabsTrigger value="summary" className="text-xs gap-1"><BarChart3 className="w-3.5 h-3.5" />Sales Summary</TabsTrigger>
           <TabsTrigger value="profit" className="text-xs gap-1"><TrendingUp className="w-3.5 h-3.5" />Profit</TabsTrigger>
           <TabsTrigger value="best" className="text-xs gap-1"><TrendingDown className="w-3.5 h-3.5" />Best Sellers</TabsTrigger>
@@ -1132,6 +1339,30 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
               </Table>
             </CardContent>
           </Card>
+          {(summary?.taxBreakdown || []).length > 0 && (
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Landmark className="w-4 h-4 text-emerald-600" />Tax collected (ታክስ)</CardTitle>
+                <CardDescription className="text-[10px]">Per-tax base and amount over the selected period.</CardDescription></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow>
+                    <TableHead>Tax</TableHead><TableHead className="text-right">Rate %</TableHead>
+                    <TableHead className="text-right">Base</TableHead><TableHead className="text-right">Amount</TableHead>
+                  </TableRow></TableHeader>
+                  <TableBody>
+                    {summary.taxBreakdown.map((t: any) => (
+                      <TableRow key={t.taxKey}>
+                        <TableCell><div className="text-xs font-medium">{t.nameEn}</div><div className="text-[9px] text-muted-foreground">{t.nameAm}</div></TableCell>
+                        <TableCell className="text-right text-xs">{t.rate}%</TableCell>
+                        <TableCell className="text-right text-xs">{money(t.totalBase)}</TableCell>
+                        <TableCell className="text-right text-xs font-semibold">{money(t.totalAmount)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
 
         <TabsContent value="profit" className="space-y-3 mt-2">
@@ -1548,10 +1779,213 @@ function pivotByDay(rows: Array<{ day: string; method: string; total: number }>)
   return Array.from(map.values())
 }
 
+// ─── Tax Center (ታክስ) — Ethiopian tax system configuration ────
+
+interface Ent { id: number; name: string; code: string; isActive: boolean }
+
+/** Parse a progressive bands JSON string ('[{"upto":2084,"rate":0},…]'). */
+function parseBands(json: string | null): Array<{ upto: number | null; rate: number }> {
+  if (!json) return []
+  try { const a = JSON.parse(json); return Array.isArray(a) ? a : [] } catch { return [] }
+}
+
+function TaxCenterView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, taxes, loadTaxes } = d
+  const canEdit = hasPermission(auth.role as any, 'taxes:edit' as Permission)
+  const isSuper = auth.role === 'super_admin'
+
+  const [entList, setEntList] = useState<Ent[]>([])
+  const [entId, setEntId] = useState<string>('')
+  const [editDlg, setEditDlg] = useState<{
+    open: boolean; cfg: TaxCfg | null; nameEn: string; nameAm: string; rate: string
+    description: string; bandsJson: string; isEnabled: boolean; appliesToSale: boolean; submitting: boolean
+  }>({ open: false, cfg: null, nameEn: '', nameAm: '', rate: '', description: '', bandsJson: '', isEnabled: false, appliesToSale: false, submitting: false })
+
+  // The enterprise whose taxes are displayed: explicit super_admin selection,
+  // else whatever the loaded tax list belongs to (first enterprise by default).
+  const currentEid = isSuper ? (parseInt(entId, 10) || taxes[0]?.enterpriseId || undefined) : undefined
+
+  // Load the enterprise list once for the super_admin enterprise selector.
+  useEffect(() => {
+    if (!isSuper) return
+    apiFetch<Ent[]>('/enterprises').then(list => { if (Array.isArray(list)) setEntList(list) }).catch(() => {})
+  }, [isSuper])
+
+  const direct = taxes.filter(t => t.category === 'direct')
+  const indirect = taxes.filter(t => t.category === 'indirect')
+
+  const openEdit = (c: TaxCfg) => setEditDlg({
+    open: true, cfg: c, nameEn: c.nameEn, nameAm: c.nameAm, rate: String(c.rate),
+    description: c.description, bandsJson: c.bandsJson || '',
+    isEnabled: c.isEnabled, appliesToSale: c.appliesToSale, submitting: false,
+  })
+
+  const saveEdit = async () => {
+    const c = editDlg.cfg
+    if (!c) return
+    if (!editDlg.nameEn.trim()) { toast({ title: 'English name is required', variant: 'destructive' }); return }
+    if (c.rateMode === 'progressive' && editDlg.bandsJson.trim()) {
+      try { JSON.parse(editDlg.bandsJson) } catch { toast({ title: 'Bands JSON is not valid JSON', variant: 'destructive' }); return }
+    }
+    setEditDlg(s => ({ ...s, submitting: true }))
+    try {
+      const body: Record<string, unknown> = {
+        nameEn: editDlg.nameEn.trim(), nameAm: editDlg.nameAm, description: editDlg.description,
+        isEnabled: editDlg.isEnabled,
+        appliesToSale: c.category === 'direct' ? c.appliesToSale : editDlg.appliesToSale,
+      }
+      if (c.rateMode === 'progressive') body.bandsJson = editDlg.bandsJson.trim() || null
+      else body.rate = Math.max(0, Math.min(100, Number(editDlg.rate) || 0))
+      await apiFetch(`/taxes/${c.id}`, { method: 'PUT', body: JSON.stringify(body) })
+      toast({ title: `${c.nameEn} updated` })
+      setEditDlg(s => ({ ...s, open: false }))
+      await loadTaxes(currentEid)
+    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
+    setEditDlg(s => ({ ...s, submitting: false }))
+  }
+
+  const toggleFlag = async (c: TaxCfg, field: 'isEnabled' | 'appliesToSale') => {
+    try {
+      await apiFetch(`/taxes/${c.id}`, { method: 'PUT', body: JSON.stringify({ [field]: !c[field] }) })
+      toast({ title: `${c.nameEn} — ${field === 'isEnabled' ? (!c.isEnabled ? 'enabled' : 'disabled') : (!c.appliesToSale ? 'will apply at POS' : "won't apply at POS")}` })
+      await loadTaxes(currentEid)
+    } catch (e: any) {
+      toast({ title: e.message, variant: 'destructive' })
+      await loadTaxes(currentEid)
+    }
+  }
+
+  const renderCard = (c: TaxCfg) => {
+    const bands = parseBands(c.bandsJson)
+    const minRate = bands.length ? Math.min(...bands.map(b => Number(b.rate) || 0)) : 0
+    const maxRate = bands.length ? Math.max(...bands.map(b => Number(b.rate) || 0)) : 0
+    return (
+      <Card key={c.id} className="shadow-sm">
+        <CardContent className="p-3 space-y-2">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-sm font-bold truncate" title={c.nameEn}>{c.nameAm}</div>
+              <div className="text-[10px] text-muted-foreground truncate">{c.nameEn} · <span className="font-mono">{c.taxKey}</span></div>
+            </div>
+            {canEdit && <Button size="sm" variant="ghost" onClick={() => openEdit(c)} className="h-6 w-6 p-0 text-muted-foreground shrink-0" title="Edit tax"><Pencil className="w-3 h-3" /></Button>}
+          </div>
+          {c.description && <div className="text-[11px] text-muted-foreground line-clamp-3">{c.description}</div>}
+          <div>
+            {c.rateMode === 'progressive' && bands.length
+              ? <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{minRate}–{maxRate}% progressive</span>
+              : <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">{c.rate}%</span>}
+          </div>
+          {c.taxKey === 'paye' && bands.length > 0 && (
+            <div className="rounded-md border overflow-hidden">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead className="h-5 text-[9px] font-medium">Up to</TableHead>
+                  <TableHead className="h-5 text-[9px] font-medium text-right">Rate</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {bands.map((b, i) => {
+                    const prev = i > 0 ? bands[i - 1].upto : null
+                    return (
+                      <TableRow key={i}>
+                        <TableCell className="py-0.5 text-[10px]">{b.upto == null ? `Above ${num(prev ?? 0)}` : num(b.upto)}</TableCell>
+                        <TableCell className="py-0.5 text-[10px] text-right font-mono">{b.rate}%</TableCell>
+                      </TableRow>
+                    )
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+          <div className="flex items-center justify-between border-t pt-2">
+            <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <Switch checked={c.isEnabled} disabled={!canEdit}
+                title={!canEdit ? 'Requires the taxes:edit permission' : 'Enable / disable this tax'}
+                onCheckedChange={() => toggleFlag(c, 'isEnabled')} />
+              Enabled
+            </label>
+            <label className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <Switch checked={c.appliesToSale} disabled={!canEdit || c.category === 'direct'}
+                title={c.category === 'direct' ? 'Direct taxes are not collected at POS' : !canEdit ? 'Requires the taxes:edit permission' : 'Apply this tax at POS checkout'}
+                onCheckedChange={() => toggleFlag(c, 'appliesToSale')} />
+              Apply at POS
+            </label>
+          </div>
+        </CardContent>
+      </Card>
+    )
+  }
+
+  return (
+    <div className="space-y-3">
+      {isSuper && (
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="w-56"><Label className="text-[10px] text-muted-foreground">Enterprise (ድርጅት)</Label>
+            <PaginatedCombobox
+              items={entList.map(e => ({ value: String(e.id), label: e.name, sublabel: e.code }))}
+              value={String(currentEid ?? '')}
+              onChange={v => { setEntId(v); loadTaxes(parseInt(v, 10)) }}
+              placeholder="Select enterprise"
+              contentClassName="w-56"
+            /></div>
+          <span className="text-[10px] text-muted-foreground pb-1.5">In POS, the selected warehouse's enterprise decides which taxes apply at checkout.</span>
+        </div>
+      )}
+      {!canEdit && <div className="text-[10px] text-muted-foreground">View-only — the taxes:edit permission (super / enterprise admin) is required to change anything.</div>}
+
+      <div className="flex items-center gap-1.5 sticky top-0 z-10 bg-background/95 backdrop-blur py-1">
+        <Landmark className="w-3.5 h-3.5 text-rose-500" />
+        <span className="text-xs font-bold">ቀጥተኛ ታክስ · Direct Tax</span>
+        <span className="text-[10px] text-muted-foreground">({direct.length})</span>
+      </div>
+      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">{direct.map(renderCard)}</div>
+
+      <div className="flex items-center gap-1.5 sticky top-0 z-10 bg-background/95 backdrop-blur py-1">
+        <Landmark className="w-3.5 h-3.5 text-emerald-600" />
+        <span className="text-xs font-bold">ቀጥተኛ ያልሆነ ታክስ · Indirect Tax</span>
+        <span className="text-[10px] text-muted-foreground">({indirect.length})</span>
+      </div>
+      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">{indirect.map(renderCard)}</div>
+
+      {!taxes.length && <div className="text-center text-sm text-muted-foreground py-8">No tax configuration loaded.</div>}
+
+      {/* Edit tax modal */}
+      <FullModal open={editDlg.open} onOpenChange={o => setEditDlg(s => ({ ...s, open: o }))}
+        title={editDlg.cfg ? <span className="flex items-center gap-2"><Landmark className="w-5 h-5 text-emerald-600" />Edit — {editDlg.cfg.nameEn}</span> : 'Edit Tax'}
+        description="Names, rate / bands, description and toggles. Category and tax key are fixed."
+        widthClass="max-w-md">
+        {editDlg.cfg && (
+          <div className="space-y-3">
+            <div><Label className="text-xs">English name *</Label><Input value={editDlg.nameEn} onChange={e => setEditDlg(s => ({ ...s, nameEn: e.target.value }))} className="h-9 text-xs" /></div>
+            <div><Label className="text-xs">Amharic name (አማርኛ)</Label><Input value={editDlg.nameAm} onChange={e => setEditDlg(s => ({ ...s, nameAm: e.target.value }))} className="h-9 text-xs" /></div>
+            {editDlg.cfg.rateMode === 'progressive' ? (<>
+              <div className="text-[10px] text-muted-foreground">Rate defined by bands — edit the progressive band JSON (bracket ceiling → marginal rate %; <span className="font-mono">"upto": null</span> means everything above the last band).</div>
+              <div><Label className="text-xs">Bands JSON</Label>
+                <Textarea value={editDlg.bandsJson} onChange={e => setEditDlg(s => ({ ...s, bandsJson: e.target.value }))} rows={8} className="font-mono text-[10px]" /></div>
+            </>) : (
+              <div><Label className="text-xs">Rate % (0–100)</Label>
+                <Input type="number" step="0.01" min="0" max="100" value={editDlg.rate} onChange={e => setEditDlg(s => ({ ...s, rate: e.target.value }))} className="h-9 text-xs" /></div>
+            )}
+            <div><Label className="text-xs">Description</Label>
+              <Textarea value={editDlg.description} onChange={e => setEditDlg(s => ({ ...s, description: e.target.value }))} className="text-xs" rows={3} /></div>
+            <div className="flex items-center justify-between border rounded-md p-2">
+              <label className="flex items-center gap-1.5 text-xs"><Switch checked={editDlg.isEnabled} onCheckedChange={v => setEditDlg(s => ({ ...s, isEnabled: v }))} />Enabled</label>
+              <label className="flex items-center gap-1.5 text-xs"><Switch checked={editDlg.appliesToSale} disabled={editDlg.cfg.category === 'direct'} title={editDlg.cfg.category === 'direct' ? 'Direct taxes are not collected at POS' : undefined} onCheckedChange={v => setEditDlg(s => ({ ...s, appliesToSale: v }))} />Apply at POS</label>
+            </div>
+            <Button className="w-full bg-emerald-600 hover:bg-emerald-700 text-white" disabled={editDlg.submitting} onClick={saveEdit}>
+              {editDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}Save changes
+            </Button>
+          </div>
+        )}
+      </FullModal>
+    </div>
+  )
+}
+
 // ─── Main export ─────────────────────────────────────────────
 
-export default function SalesSection({ view }: { view: 'sales' | 'customers' | 'reports' }) {
+export default function SalesSection({ view }: { view: 'sales' | 'customers' | 'reports' | 'taxes' }) {
   const d = useSalesData()
+  const [tab, setTab] = useState('pos')
   if (view === 'customers') {
     return (
       <div className="space-y-3">
@@ -1576,14 +2010,29 @@ export default function SalesSection({ view }: { view: 'sales' | 'customers' | '
       </div>
     )
   }
+  if (view === 'taxes') {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center gap-2">
+          <Landmark className="w-5 h-5 text-emerald-600" />
+          <h1 className="text-lg font-bold">Tax Center</h1>
+          <span className="text-xs text-muted-foreground">ታክስ · Ethiopian tax system · direct & indirect · configurable</span>
+        </div>
+        <TaxCenterView d={d} />
+      </div>
+    )
+  }
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-2">
-        <ShoppingBag className="w-5 h-5 text-emerald-600" />
-        <h1 className="text-lg font-bold">Sales</h1>
-        <span className="text-xs text-muted-foreground">point of sale · history · payments · returns</span>
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div className="flex items-center gap-2">
+          <ShoppingBag className="w-5 h-5 text-emerald-600" />
+          <h1 className="text-lg font-bold">Sales</h1>
+          <span className="text-xs text-muted-foreground">point of sale · history · payments · returns · taxes</span>
+        </div>
+        <Button size="sm" onClick={() => setTab('pos')} className="bg-gradient-to-r from-emerald-500 to-emerald-600 text-white h-7 text-xs"><Plus className="w-3 h-3 mr-1" />New Sale</Button>
       </div>
-      <Tabs defaultValue="pos">
+      <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="h-9">
           <TabsTrigger value="pos" className="text-xs gap-1"><ShoppingBag className="w-3.5 h-3.5" />New Sale (POS)</TabsTrigger>
           <TabsTrigger value="history" className="text-xs gap-1"><Receipt className="w-3.5 h-3.5" />Sales History</TabsTrigger>

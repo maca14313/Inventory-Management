@@ -28,7 +28,7 @@ import {
   Paperclip, Download, Upload, Image as ImageIcon, File as FileIcon, FileImage,
   Table as TableIcon, Presentation, Video, Music, Archive, Code, Files, Tags,
   ShieldCheck, KeyRound, SlidersHorizontal, UserCog, UserRound,
-  ShoppingBag, Contact, BarChart3,
+  ShoppingBag, Contact, BarChart3, Landmark,
 } from 'lucide-react'
 import {
   BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid,
@@ -56,6 +56,7 @@ const ICONS: Record<string, React.ComponentType<any>> = {
   LayoutDashboard, Package, Warehouse: WHIcon, Users, ShoppingCart, Tag, ClipboardCheck,
   Box, Truck, Building2, GitBranch, Shield, ShieldCheck, Globe, ArrowUpFromLine, ArrowDownToLine, Layers, RotateCcw,
   Paperclip, ShoppingBag, Contact, BarChart3,
+  Landmark: Landmark,
 }
 
 const PIE_COLORS = ['#10b981','#3b82f6','#f59e0b','#ef4444','#8b5cf6','#ec4899','#14b8a6','#f97316']
@@ -618,6 +619,9 @@ export default function IMSApp() {
   const auth = useAuthStore()
   const { theme, setTheme } = useTheme()
   const [mounted, setMounted] = useState(false)
+  // Hydration-safe: next-themes returns undefined pre-mount, so always render the
+  // light/Moon variant on the server and first client render, then correct after mount.
+  const isDark = mounted && theme === 'dark'
   // ─── Session rehydration (#2.0 fix) ─────────────────────────
   // The 7-day `ims-session` cookie survives a page refresh, but the zustand
   // store is in-memory only — so a refresh used to land on Sign In. On mount
@@ -1623,6 +1627,7 @@ export default function IMSApp() {
     { key: 'features', label: 'Features', icon: 'ToggleLeft', href: '/features', permission: 'enterprises:set_features' as Permission },
     { key: 'sales', label: 'Sales', icon: 'ShoppingBag', href: '/sales', permission: 'sales:view' as Permission },
     { key: 'customers', label: 'Customers', icon: 'Contact', href: '/customers', permission: 'customers:view' as Permission },
+    { key: 'taxes', label: 'Tax Center', icon: 'Landmark', href: '/taxes', permission: 'taxes:view' as Permission },
     { key: 'reports', label: 'Reports', icon: 'BarChart3', href: '/reports', permission: 'reports:view' as Permission },
   ]).filter((v, i, a) => a.findIndex(x => x.key === v.key) === i)
 
@@ -3982,6 +3987,7 @@ export default function IMSApp() {
     if (page === 'sales') return <SalesSection view="sales" />
     if (page === 'customers') return <SalesSection view="customers" />
     if (page === 'reports') return <SalesSection view="reports" />
+    if (page === 'taxes') return <SalesSection view="taxes" />
 
     return null
   }
@@ -4063,7 +4069,7 @@ export default function IMSApp() {
               // - Bottom "More" group: categories, orders, suppliers, audit, features
               const ORG_KEYS = new Set(['enterprises', 'branches', 'warehouses', 'users'])
               const INV_KEYS = new Set(['products', 'stock', 'sales', 'stockIn', 'stockOut', 'returns'])
-              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'customers', 'reports', 'audit', 'features', 'attachments', 'permissions'])
+              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'customers', 'reports', 'audit', 'features', 'attachments', 'permissions', 'taxes'])
               const present = new Set(navItems.map(n => n.key))
               const top = navItems.filter(n => n.key === 'dashboard')
               const org = navItems.filter(n => ORG_KEYS.has(n.key))
@@ -4095,10 +4101,10 @@ export default function IMSApp() {
           </nav>
 
           <div className="p-3 border-t space-y-2">
-            <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            <button onClick={() => setTheme(isDark ? 'light' : 'dark')}
               className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground transition">
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              {theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+              {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {isDark ? 'Light Mode' : 'Dark Mode'}
             </button>
             <div className="flex gap-1 justify-center">{locales.map(l => (
               <button key={l.code} onClick={() => setLocale(l.code)} className={`px-2 py-1 rounded-lg text-[10px] font-medium transition ${locale === l.code ? 'bg-blue-600 text-white' : 'bg-muted/50 text-muted-foreground hover:bg-muted'}`}>{l.code.toUpperCase()}</button>))}</div>
@@ -4112,8 +4118,8 @@ export default function IMSApp() {
             <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center"><Box className="w-3.5 h-3.5 text-white" /></div>
             <span className="font-bold text-sm">{t(locale, 'appName')}</span>
             <div className="ml-auto flex items-center gap-2">
-              <button onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} className="text-muted-foreground hover:text-foreground p-1.5 hover:bg-muted rounded-lg">
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              <button onClick={() => setTheme(isDark ? 'light' : 'dark')} className="text-muted-foreground hover:text-foreground p-1.5 hover:bg-muted rounded-lg">
+                {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
             </div>
           </header>

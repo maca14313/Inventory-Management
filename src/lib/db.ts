@@ -26,6 +26,7 @@
 
 import { orm } from './orm'
 import { all as dbAll } from './mysql'
+import { ETHIOPIAN_TAXES } from './constants'
 
 // ─── Core Types ─────────────────────────────────────────────
 
@@ -757,6 +758,7 @@ export interface Sale {
   items?: SaleItem[]
   payments?: SalePayment[]
   returns?: SaleReturn[]
+  taxes?: SaleTaxRow[]
 }
 
 export interface SaleItem {
@@ -781,6 +783,28 @@ export interface SaleReturn {
   notes: string; returnedAt: string; createdAt: string; updatedAt: string
 }
 
+/** One configured Ethiopian tax type for an enterprise (Ethiopian tax module,
+ *  migrations/004_tax_module.sql). Seeded from ETHIOPIAN_TAXES and then
+ *  editable per enterprise (names, description, rate, toggles, bands). */
+export interface TaxConfig {
+  id: number; enterpriseId: number; taxKey: string
+  nameEn: string; nameAm: string
+  category: 'direct' | 'indirect' | string
+  description: string
+  rate: number; rateMode: 'flat' | 'progressive' | string
+  bandsJson: string | null
+  appliesToSale: boolean; sortOrder: number; isEnabled: boolean
+  createdAt: string; updatedAt: string
+}
+
+/** Per-sale tax breakdown snapshot — one row per sale + taxKey, captured at
+ *  POS sale time from the enterprise's enabled, sale-applicable TaxConfigs. */
+export interface SaleTaxRow {
+  id: number; saleId: number; taxKey: string
+  nameEn: string; nameAm: string; category: string
+  rate: number; base: number; amount: number
+}
+
 export interface SaleInput {
   warehouseId: number
   items: Array<{
@@ -795,6 +819,10 @@ export interface SaleInput {
   customerName?: string
   discountAmount?: number
   taxRate?: number
+  /** Ethiopian tax module: when given (non-empty), the per-sale tax breakdown
+   *  is computed from the enterprise's TaxConfig rows and body.taxRate is
+   *  ignored. Absent/empty keeps the legacy single-rate path. */
+  taxes?: Array<{ taxKey: string; rate?: number }>
   payments?: Array<{ method: string; amount: number; reference?: string | null }>
   notes?: string
 }
@@ -3133,6 +3161,107 @@ export const db = {
     },
   },
 
+  // ── Taxes (Ethiopian tax module — ታክስ) ───────────────
+  taxes: {
+    /** Ensure every ETHIOPIAN_TAXES default exists for the enterprise.
+     *  Idempotent — only missing (enterpriseId, taxKey) rows are inserted.
+     *  Used by list() and the demo seed (never seeds for a missing enterprise). */
+    ensureDefaults: async (ctx: AuthContext, enterpriseId: number): Promise<void> => {
+      const ent = await orm.enterprise.findUnique({ where: { id: enterpriseId } })
+      if (!ent) return
+      const existing = await orm.taxConfig.findMany({
+        where: { enterpriseId },
+        select: { taxKey: true },
+      })
+      const have = new Set((existing as unknown as Array<{ taxKey: string }>).map(r => String(r.taxKey)))
+      const missing = ETHIOPIAN_TAXES.filter(t => !have.has(t.taxKey))
+      if (missing.length === 0) return
+      await orm.taxConfig.createMany({
+        data: missing.map(t => ({
+          enterpriseId,
+          taxKey: t.taxKey,
+          nameEn: t.nameEn,
+          nameAm: t.nameAm,
+          category: t.category,
+          description: t.description,
+          rate: t.rate,
+          rateMode: t.rateMode,
+          bandsJson: t.bandsJson,
+          appliesToSale: t.appliesToSale,
+          sortOrder: t.sortOrder,
+          isEnabled: t.isEnabled,
+        })),
+        skipDuplicates: true,
+      })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId,
+          action: 'tax.defaults', entity: 'TaxConfig', entityId: null,
+          details: `Seeded ${missing.length} Ethiopian tax config default(s): ${missing.map(t => t.taxKey).join(', ')}`,
+        },
+      })
+    },
+
+    /** All tax configurations for an enterprise, ordered by sortOrder.
+     *  super_admin may pass any eid (defaults to the first enterprise);
+     *  every other role is locked to its own enterprise. */
+    list: async (ctx: AuthContext, eid?: number): Promise<TaxConfig[]> => {
+      let enterpriseId = eid
+      if (ctx.role !== 'super_admin') enterpriseId = ctx.enterpriseId ?? 0
+      if (!enterpriseId) {
+        const first = await orm.enterprise.findFirst({ orderBy: { id: 'asc' } })
+        if (!first) return []
+        enterpriseId = Number((first as { id: number }).id)
+      }
+      await db.taxes.ensureDefaults(ctx, enterpriseId)
+      const rows = await orm.taxConfig.findMany({
+        where: { enterpriseId },
+        orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+      })
+      return ser(rows) as TaxConfig[]
+    },
+
+    /** Edit a tax configuration: names, description, rate (0..100), the
+     *  POS applicability / enabled toggles and the progressive bands JSON.
+     *  taxKey, category and rateMode stay fixed. */
+    update: async (
+      ctx: AuthContext,
+      id: number,
+      patch: {
+        nameEn?: string; nameAm?: string; description?: string
+        rate?: number; appliesToSale?: boolean; isEnabled?: boolean
+        bandsJson?: string | null
+      },
+    ): Promise<TaxConfig> => {
+      const existing = await orm.taxConfig.findUnique({ where: { id } })
+      if (!existing) throw new Error('Not found')
+      if (ctx.role !== 'super_admin' && existing.enterpriseId !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      const data: Record<string, unknown> = {}
+      if (patch.nameEn !== undefined) data.nameEn = String(patch.nameEn).trim()
+      if (patch.nameAm !== undefined) data.nameAm = String(patch.nameAm)
+      if (patch.description !== undefined) data.description = String(patch.description)
+      if (patch.rate !== undefined) {
+        const rate = Number(patch.rate)
+        if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+          throw new Error('Validation: tax rate must be a number between 0 and 100')
+        }
+        data.rate = rate
+      }
+      if (patch.appliesToSale !== undefined) data.appliesToSale = !!patch.appliesToSale
+      if (patch.isEnabled !== undefined) data.isEnabled = !!patch.isEnabled
+      if (patch.bandsJson !== undefined) data.bandsJson = patch.bandsJson === null ? null : String(patch.bandsJson)
+      const r = await orm.taxConfig.update({ where: { id }, data })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: existing.enterpriseId,
+          action: 'tax.update', entity: 'TaxConfig', entityId: id,
+          details: `Updated tax config "${existing.taxKey}": ${Object.keys(data).join(', ') || 'no changes'}`,
+        },
+      })
+      return ser(r) as TaxConfig
+    },
+  },
+
   // ── Sales (POS) ─────────────────────────────────────────
   sales: {
     findMany: async (
@@ -3190,6 +3319,7 @@ export const db = {
           items: { include: { product: { select: { id: true, name: true, sku: true, unit: true } } } },
           payments: true,
           returns: true,
+          taxes: true,
         },
       })
       const withReturnedQty = rows.map(r => ({
@@ -3214,6 +3344,7 @@ export const db = {
           items: { include: { product: { select: { id: true, name: true, sku: true, unit: true } } } },
           payments: { include: { receivedBy: { select: { fullName: true } } } },
           returns: true,
+          taxes: true,
         },
       })
       if (!r) return null
@@ -3280,9 +3411,51 @@ export const db = {
       }
 
       const discountAmount = round2(Math.max(0, Math.min(Number(d.discountAmount ?? 0), subtotal)))
-      const taxRate = Math.max(0, Number(d.taxRate ?? 0))
-      if (taxRate > 100) throw new Error('Validation: tax rate cannot exceed 100%')
-      const taxAmount = round2((subtotal - discountAmount) * taxRate / 100)
+      // ── Ethiopian tax module (004): body.taxes = [{ taxKey, rate? }] ──
+      // When given (non-empty), the per-sale tax breakdown is computed from the
+      // enterprise's enabled + sale-applicable TaxConfig rows (base = subtotal
+      // − discount) and the legacy single-rate body.taxRate is IGNORED.
+      // Absent/empty → the legacy path below keeps the exact previous behaviour.
+      const taxBase = round2(Math.max(0, subtotal - discountAmount))
+      const taxRequest = Array.isArray(d.taxes)
+        ? d.taxes.filter(t => t && typeof t.taxKey === 'string' && t.taxKey !== '')
+        : []
+      const saleTaxRows: Array<{
+        taxKey: string; nameEn: string; nameAm: string; category: string
+        rate: number; base: number; amount: number
+      }> = []
+      let taxRate: number
+      let taxAmount: number
+      if (taxRequest.length > 0) {
+        const configs = (await orm.taxConfig.findMany({ where: { enterpriseId } })) as unknown as Array<{
+          taxKey: string; nameEn: string; nameAm: string; category: string
+          rate: number; isEnabled: boolean; appliesToSale: boolean
+        }>
+        const seenKeys = new Set<string>()
+        for (const t of taxRequest) {
+          if (seenKeys.has(t.taxKey)) continue
+          seenKeys.add(t.taxKey)
+          const cfg = configs.find(c => c.taxKey === t.taxKey)
+          if (!cfg || !cfg.isEnabled || !cfg.appliesToSale) continue
+          const override = Number(t.rate)
+          const rate = Number.isFinite(override) && override >= 0
+            ? Math.min(round2(override), 100)
+            : Number(cfg.rate)
+          const amount = round2(taxBase * rate / 100)
+          if (!(amount > 0)) continue
+          saleTaxRows.push({
+            taxKey: cfg.taxKey, nameEn: cfg.nameEn, nameAm: cfg.nameAm,
+            category: cfg.category, rate, base: taxBase, amount,
+          })
+        }
+        taxAmount = round2(saleTaxRows.reduce((s, r) => s + r.amount, 0))
+        // aggregate effective rate — keeps Sale.taxRate meaningful for old UIs
+        taxRate = taxBase > 0 ? round2(taxAmount / taxBase * 100) : 0
+      } else {
+        taxRate = Math.max(0, Number(d.taxRate ?? 0))
+        if (taxRate > 100) throw new Error('Validation: tax rate cannot exceed 100%')
+        taxAmount = round2((subtotal - discountAmount) * taxRate / 100)
+      }
       const total = round2(subtotal - discountAmount + taxAmount)
 
       const payments = (d.payments ?? []).map(p => ({
@@ -3372,6 +3545,21 @@ export const db = {
               reference: p.reference,
               receivedById: ctx.userId || null,
               paidAt: new Date(),
+            },
+          })
+        }
+        // Per-sale tax breakdown snapshot (Ethiopian tax module)
+        for (const st of saleTaxRows) {
+          await tx.saleTax.create({
+            data: {
+              saleId: sale.id,
+              taxKey: st.taxKey,
+              nameEn: st.nameEn,
+              nameAm: st.nameAm,
+              category: st.category,
+              rate: st.rate,
+              base: st.base,
+              amount: st.amount,
             },
           })
         }
@@ -3588,7 +3776,7 @@ export const db = {
       const to = parseDateMs(opts.to) ?? Date.now() + 86400000
       const scope = await saleScopeSql(ctx)
       if (scope.sql === '1=0') {
-        return { granularity, from, to, buckets: [], totals: { revenue: 0, saleCount: 0, avgSale: 0, discountTotal: 0, taxTotal: 0, collected: 0, outstanding: 0, refunds: 0, profit: 0 } }
+        return { granularity, from, to, buckets: [], totals: { revenue: 0, saleCount: 0, avgSale: 0, discountTotal: 0, taxTotal: 0, collected: 0, outstanding: 0, refunds: 0, profit: 0 }, taxBreakdown: [] }
       }
       const bucket = bucketExpr('S', 'createdAt', granularity)
       const rows = await dbAll<Record<string, unknown>>(
@@ -3637,7 +3825,28 @@ export const db = {
         outstanding: round2(buckets.reduce((s, b) => s + b.outstanding, 0)),
         profit: round2(buckets.reduce((s, b) => s + b.profit, 0)),
       }
-      return { granularity, from, to, buckets, totals }
+      // Ethiopian tax module: per-tax aggregation over the period + scope
+      const taxRows = await dbAll<Record<string, unknown>>(
+        `SELECT ST.taxKey AS taxKey,
+          MAX(ST.nameEn) AS nameEn, MAX(ST.nameAm) AS nameAm,
+          AVG(ST.rate) AS rate,
+          SUM(ST.base) AS totalBase, SUM(ST.amount) AS totalAmount
+        FROM SaleTax ST
+        JOIN Sale S ON S.id = ST.saleId
+        WHERE S.status != 'voided' AND S.createdAt >= ? AND S.createdAt < ? AND ${scope.sql}
+        GROUP BY ST.taxKey
+        ORDER BY totalAmount DESC`,
+        [from, to, ...scope.params],
+      )
+      const taxBreakdown = taxRows.map(r => ({
+        taxKey: String(r.taxKey),
+        nameEn: String(r.nameEn ?? ''),
+        nameAm: String(r.nameAm ?? ''),
+        rate: r.rate === null || r.rate === undefined ? null : round2(Number(r.rate)),
+        totalBase: round2(Number(r.totalBase ?? 0)),
+        totalAmount: round2(Number(r.totalAmount ?? 0)),
+      }))
+      return { granularity, from, to, buckets, totals, taxBreakdown }
     },
 
     /** Profit by product AND by period — both from the same date-ranged query set. */

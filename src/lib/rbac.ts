@@ -78,6 +78,8 @@ export type Permission =
   | 'sales:view' | 'sales:create' | 'sales:edit' | 'sales:delete'
   // Customers
   | 'customers:view' | 'customers:create' | 'customers:edit' | 'customers:delete'
+  // Taxes (Ethiopian tax module)
+  | 'taxes:view' | 'taxes:edit'
   // Reports
   | 'reports:view'
 
@@ -93,6 +95,7 @@ export const PERMISSION_GROUPS = {
   stock: { label: 'Stock', perms: ['stock:view','stock:adjust'] as Permission[] },
   orders: { label: 'Orders', perms: ['orders:view','orders:create','orders:edit','orders:approve','orders:cancel'] as Permission[] },
   suppliers: { label: 'Suppliers', perms: ['suppliers:view','suppliers:create','suppliers:edit','suppliers:delete'] as Permission[] },
+  taxes: { label: 'Taxes (Ethiopian)', perms: ['taxes:view','taxes:edit'] as Permission[] },
 } as const
 
 // ─── Role → Permissions Mapping ──────────────────────────────
@@ -113,6 +116,7 @@ const ROLE_PERMISSIONS: Record<RoleLevel, Permission[]> = {
     'stock:view', 'stock:adjust',
     'orders:view', 'orders:create', 'orders:edit', 'orders:approve', 'orders:cancel',
     'suppliers:view', 'suppliers:create', 'suppliers:edit', 'suppliers:delete',
+    'taxes:view', 'taxes:edit',
   ],
 
   branch_admin: [
@@ -126,6 +130,7 @@ const ROLE_PERMISSIONS: Record<RoleLevel, Permission[]> = {
     'stock:view', 'stock:adjust',
     'orders:view', 'orders:create', 'orders:edit', 'orders:approve',
     'suppliers:view',
+    'taxes:view',
   ],
 
   warehouse_admin: [
@@ -138,6 +143,7 @@ const ROLE_PERMISSIONS: Record<RoleLevel, Permission[]> = {
     'stock:view', 'stock:adjust',
     'orders:view', 'orders:create', 'orders:edit',
     'suppliers:view',
+    'taxes:view',
   ],
 }
 

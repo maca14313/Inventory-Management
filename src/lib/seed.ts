@@ -53,6 +53,11 @@ export async function seedDemoData(): Promise<void> {
     },
   })
 
+  // ─── Ethiopian tax configs (the 10 tax types per enterprise) ──
+  for (const ent of [acme, beta, gamma]) {
+    await db.taxes.ensureDefaults(SUPER_CTX, ent.id)
+  }
+
   // ─── Branches ──────────────────────────────────────────
   const acmeHQ = await orm.branch.create({
     data: { enterpriseId: acme.id, name: 'Acme HQ', code: 'ACME-HQ', location: 'New York, NY', managerName: 'Alice Johnson', managerEmail: 'alice@acme.com', isActive: true },
@@ -277,14 +282,15 @@ export async function seedDemoData(): Promise<void> {
   } as any)
 
   // ─── Sales (POS) ───────────────────────────────────────
-  // Sale 1 — today, walk-in, cash + card mix, 15% VAT, returns 1 keyboard later
+  // Sale 1 — today, walk-in, cash + card mix, 15% VAT (Ethiopian tax module
+  // breakdown), returns 1 keyboard later
   const sale1 = await db.sales.create(SUPER_CTX, {
     warehouseId: acmeHQWh1.id,
     items: [
       { productId: laptop!.id, quantity: 1, unitPrice: 1299.99 },
       { productId: keyboard!.id, quantity: 2, unitPrice: 79.99 },
     ],
-    discountAmount: 50, taxRate: 15,
+    discountAmount: 50, taxes: [{ taxKey: 'vat' }],
     payments: [
       { method: 'cash', amount: 1000 },
       { method: 'card', amount: 621.47 },
@@ -309,12 +315,13 @@ export async function seedDemoData(): Promise<void> {
     notes: 'Bulk keyboard purchase',
   } as any)
 
-  // Sale 3 — 6 days ago, credit sale for John's Cafe: partial payment, outstanding debt
+  // Sale 3 — 6 days ago, credit sale for John's Cafe: 15% VAT breakdown,
+  // partial payment, outstanding debt
   const sale3 = await db.sales.create(SUPER_CTX, {
     warehouseId: acmeHQWh1.id,
     items: [{ productId: laptop!.id, quantity: 2, unitPrice: 1249.99 }],
     customerId: cust2.id,
-    taxRate: 15,
+    taxes: [{ taxKey: 'vat' }],
     payments: [{ method: 'bank_transfer', amount: 1000, reference: 'TRF-8841' }],
     notes: 'Credit sale — 15 days',
   } as any)
@@ -402,7 +409,8 @@ async function backdateSale(saleId: number, ts: number): Promise<void> {
 /** Wipe all data (order matters — children first). Kept as a helper for reset flows. */
 async function wipeDatabase(): Promise<void> {
   const tables = [
-    'SaleReturn', 'SalePayment', 'SaleItem', 'Sale', 'Customer',
+    'SaleReturn', 'SalePayment', 'SaleItem', 'SaleTax', 'Sale', 'Customer',
+    'TaxConfig',
     'AuditLog', 'NonReturnable', 'NonReturnableRecorder', 'Return', 'ReturnRecorder',
     'StockOutItem', 'StockOutRecorder', 'StockInItem', 'StockInRecorder',
     'OrderItem', 'Order', 'Stock', 'Lot', 'AttachmentMeta', 'Attachment',

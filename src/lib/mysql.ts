@@ -250,6 +250,7 @@ export const MODELS: Record<string, ModelDef> = {
       users: { kind: 'ToMany', relatedModel: 'User', relatedFk: 'enterpriseId' },
       lots: { kind: 'ToMany', relatedModel: 'Lot', relatedFk: 'enterpriseId' },
       attachments: { kind: 'ToMany', relatedModel: 'Attachment', relatedFk: 'enterpriseId' },
+      taxConfigs: { kind: 'ToMany', relatedModel: 'TaxConfig', relatedFk: 'enterpriseId' },
     },
   },
   Branch: {
@@ -580,6 +581,7 @@ export const MODELS: Record<string, ModelDef> = {
       items: { kind: 'ToMany', relatedModel: 'SaleItem', relatedFk: 'saleId' },
       payments: { kind: 'ToMany', relatedModel: 'SalePayment', relatedFk: 'saleId' },
       returns: { kind: 'ToMany', relatedModel: 'SaleReturn', relatedFk: 'saleId' },
+      taxes: { kind: 'ToMany', relatedModel: 'SaleTax', relatedFk: 'saleId' },
     },
   },
   SaleItem: {
@@ -620,6 +622,35 @@ export const MODELS: Record<string, ModelDef> = {
       sale: { kind: 'toOne', fk: 'saleId', relatedModel: 'Sale' },
       saleItem: { kind: 'toOne', fk: 'saleItemId', relatedModel: 'SaleItem' },
     },
+  },
+  TaxConfig: {
+    fields: {
+      id: { type: 'int' }, enterpriseId: { type: 'int' }, taxKey: { type: 'string' },
+      nameEn: { type: 'string' }, nameAm: STR,
+      category: { type: 'string', default: 'indirect' },
+      description: { type: 'string' },
+      rate: FLT, rateMode: { type: 'string', default: 'flat' },
+      bandsJson: STRN, appliesToSale: BOOL, sortOrder: INT,
+      isEnabled: { type: 'bool', default: true },
+      createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      enterprise: { kind: 'toOne', fk: 'enterpriseId', relatedModel: 'Enterprise' },
+    },
+    compoundUniques: { enterpriseId_taxKey: ['enterpriseId', 'taxKey'] },
+  },
+  SaleTax: {
+    fields: {
+      id: { type: 'int' }, saleId: { type: 'int' }, taxKey: { type: 'string' },
+      nameEn: { type: 'string' }, nameAm: STR,
+      category: { type: 'string', default: 'indirect' },
+      rate: FLT, base: FLT, amount: FLT,
+      createdAt: DT,
+    },
+    relations: {
+      sale: { kind: 'toOne', fk: 'saleId', relatedModel: 'Sale' },
+    },
+    compoundUniques: { saleId_taxKey: ['saleId', 'taxKey'] },
   },
 }
 

@@ -11,6 +11,11 @@
  *      Sales/POS lifecycle — create customer → credit sale → add payment →
  *      return with restock → void — plus validation-error checks, then
  *      deletes what it created. Use --read-only to skip mutations.
+ *   4. Ethiopian tax module (ታክስ): GET /api/taxes for every role (10 tax
+ *      types per enterprise), super_admin cross-enterprise ?eid switch, a
+ *      no-op PUT /api/taxes/:id, a POS sale with taxes:[{taxKey:"vat"}]
+ *      (per-sale VAT breakdown + summary taxBreakdown), and a 403 check for
+ *      roles without taxes:edit.
  *
  * Usage:
  *   node scripts/smoke-test.mjs                 # http://localhost:3000
@@ -99,6 +104,7 @@ const GET_ENDPOINTS = [
   '/api/permissions/subordinates',
   '/api/sales',
   '/api/customers',
+  '/api/taxes',
   '/api/sales/reports/summary',
   '/api/sales/reports/summary?granularity=week',
   '/api/sales/reports/summary?granularity=month',
@@ -169,6 +175,40 @@ async function main() {
     const res = await jarFetch(s.jar, '/api/sales', { headers: hdr(s.jar, s.user) })
     const list = Array.isArray(res.body) ? res.body : []
     ok('enterprise admin sees enterprise sales (both warehouses)', res.status === 200 && list.length > 0, `${list.length} rows`)
+  }
+
+  // ── 4b. Ethiopian tax module (ታክስ) — view checks ───────
+  {
+    const s = sessions['superadmin']
+    const h = hdr(s.jar, s.user)
+    const taxRes = await jarFetch(s.jar, '/api/taxes', { headers: h })
+    const taxes = Array.isArray(taxRes.body) ? taxRes.body : []
+    ok('superadmin GET /api/taxes (10 tax types)', taxRes.status === 200 && taxes.length === 10, `status ${taxRes.status}, ${taxes.length} rows`)
+    const paye = taxes.find(t => t.taxKey === 'paye')
+    const vat = taxes.find(t => t.taxKey === 'vat')
+    const surtax = taxes.find(t => t.taxKey === 'surtax')
+    ok('paye/vat/surtax seeded contract (bands, POS flags, toggles)',
+      !!paye && paye.category === 'direct' && paye.rateMode === 'progressive' && !!paye.bandsJson && paye.appliesToSale === false &&
+      !!vat && vat.category === 'indirect' && vat.rate === 15 && vat.appliesToSale === true && vat.isEnabled === true &&
+      !!surtax && surtax.appliesToSale === true && surtax.isEnabled === false,
+      `paye mode=${paye ? paye.rateMode : '—'}, vat=${vat ? vat.rate : '—'}%, surtax enabled=${surtax ? surtax.isEnabled : '—'}`)
+    const entRes = await jarFetch(s.jar, '/api/enterprises', { headers: h })
+    const ents = Array.isArray(entRes.body) ? entRes.body : []
+    if (ents.length > 1 && vat) {
+      const other = ents.find(e => e.id !== vat.enterpriseId)
+      const otherRes = await jarFetch(s.jar, `/api/taxes?eid=${other.id}`, { headers: h })
+      const otherTaxes = Array.isArray(otherRes.body) ? otherRes.body : []
+      ok('superadmin GET /api/taxes?eid=<other enterprise>',
+        otherRes.status === 200 && otherTaxes.length === 10 && otherTaxes.every(t => t.enterpriseId === other.id),
+        `status ${otherRes.status}, ${otherTaxes.length} rows for eid ${other.id}`)
+    }
+    for (const username of ['acme_admin', 'acme_hq_admin', 'acme_wh1_admin', 'acme_wh1_user']) {
+      const t = sessions[username]
+      if (!t) continue
+      const res = await jarFetch(t.jar, '/api/taxes', { headers: hdr(t.jar, t.user) })
+      const list = Array.isArray(res.body) ? res.body : []
+      ok(`${username} GET /api/taxes (taxes:view)`, res.status === 200 && list.length === 10, `status ${res.status}, ${list.length} rows`)
+    }
   }
 
   if (READ_ONLY) {
@@ -247,6 +287,56 @@ async function main() {
     // 5h. Customer with sales cannot be deleted → 400, then leave the customer for the audit trail
     const delBlocked = await jarFetch(s.jar, `/api/customers/${custId}`, { method: 'DELETE', headers: h })
     ok('400 on deleting a customer with sales history', delBlocked.status === 400, `status ${delBlocked.status}`)
+
+    // 5i. Ethiopian tax module — configurable VAT breakdown on a POS sale
+    const taxListRes = await jarFetch(s.jar, '/api/taxes', { headers: h })
+    const taxList = Array.isArray(taxListRes.body) ? taxListRes.body : []
+    const vatRow = taxList.find(t => t.taxKey === 'vat')
+    ok('lifecycle: VAT config present (rate 15)', !!vatRow && vatRow.rate === 15, `id ${vatRow ? vatRow.id : '—'}`)
+    if (vatRow) {
+      const updRes = await jarFetch(s.jar, `/api/taxes/${vatRow.id}`, { method: 'PUT', headers: h, body: JSON.stringify({ rate: 15 }) })
+      ok('PUT /api/taxes/:id (no-op rate update)', updRes.status === 200 && updRes.body.rate === 15, `status ${updRes.status}`)
+      const badRate = await jarFetch(s.jar, `/api/taxes/${vatRow.id}`, { method: 'PUT', headers: h, body: JSON.stringify({ rate: 150 }) })
+      ok('400 on tax rate above 100', badRate.status === 400, `status ${badRate.status}`)
+
+      const expectedBase = Math.round(product.price * 100) / 100
+      const expectedVat = Math.round((expectedBase * 15 / 100 + Number.EPSILON) * 100) / 100
+      const vatSaleRes = await jarFetch(s.jar, '/api/sales', {
+        method: 'POST', headers: h,
+        body: JSON.stringify({
+          warehouseId: row.warehouseId,
+          items: [{ productId: row.productId, quantity: 1, unitPrice: product.price }],
+          customerId: custId,
+          taxes: [{ taxKey: 'vat' }],
+          payments: [{ method: 'cash', amount: Math.max(1, Math.round(product.price * 0.4 * 100) / 100) }],
+          notes: 'smoke-test sale with Ethiopian VAT',
+        }),
+      })
+      ok('POST /api/sales with taxes:[{taxKey:"vat"}]', vatSaleRes.status === 200 && vatSaleRes.body.saleCode, `status ${vatSaleRes.status} ${vatSaleRes.body.saleCode || ''}`)
+      const vatSale = vatSaleRes.body || {}
+      const vatEntry = (vatSale.taxes || []).find(t => t.taxKey === 'vat')
+      ok('vat sale taxAmount = 15% of (subtotal − discount)', Math.abs((vatSale.taxAmount || 0) - expectedVat) < 0.006, `taxAmount ${vatSale.taxAmount} ≈ ${expectedVat}`)
+      ok('vat sale carries a SaleTax breakdown row',
+        !!vatEntry && vatEntry.rate === 15 && Math.abs(vatEntry.base - expectedBase) < 0.001 && Math.abs(vatEntry.amount - expectedVat) < 0.006 && vatEntry.nameAm === 'ተጨማሪ እሴት ታክስ (VAT)',
+        vatEntry ? `amount ${vatEntry.amount} on base ${vatEntry.base}` : 'missing')
+      const detailRes = await jarFetch(s.jar, `/api/sales/${vatSale.id}`, { headers: h })
+      ok('GET /api/sales/:id returns the taxes breakdown', detailRes.status === 200 && (detailRes.body.taxes || []).some(t => t.taxKey === 'vat'), `status ${detailRes.status}`)
+      const listRes = await jarFetch(s.jar, '/api/sales', { headers: h })
+      const listSale = (Array.isArray(listRes.body) ? listRes.body : []).find(x => x.id === vatSale.id)
+      ok('GET /api/sales list includes the taxes breakdown', !!listSale && (listSale.taxes || []).some(t => t.taxKey === 'vat'), listSale ? `sale ${listSale.saleCode}` : 'not in list')
+      const sumRes = await jarFetch(s.jar, '/api/sales/reports/summary', { headers: h })
+      const breakdown = sumRes.body && Array.isArray(sumRes.body.taxBreakdown) ? sumRes.body.taxBreakdown : null
+      ok('summary report has taxBreakdown with VAT totals', Array.isArray(breakdown) && breakdown.some(t => t.taxKey === 'vat' && t.totalAmount > 0), breakdown ? `${breakdown.length} tax key(s)` : 'missing')
+      const voidVat = await jarFetch(s.jar, `/api/sales/${vatSale.id}`, { method: 'DELETE', headers: h })
+      ok('DELETE /api/sales/:id (vat sale void + restock)', voidVat.status === 200 && voidVat.body.status === 'voided', `status ${voidVat.status}`)
+
+      // 5j. taxes:edit is super_admin + enterprise_admin only — branch admin must get 403
+      const branch = sessions['acme_hq_admin']
+      if (branch) {
+        const res = await jarFetch(branch.jar, `/api/taxes/${vatRow.id}`, { method: 'PUT', headers: hdr(branch.jar, branch.user), body: JSON.stringify({ rate: 15 }) })
+        ok('branch admin 403 on PUT /api/taxes/:id (no taxes:edit)', res.status === 403, `status ${res.status}`)
+      }
+    }
   }
 
   // ── 6. Role-restriction spot-checks (mutations) ─────────────

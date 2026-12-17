@@ -53,7 +53,8 @@ async function dropAll() {
   })
   const tables = [
     // Sales module first (children before parents)
-    'SaleReturn', 'SalePayment', 'SaleItem', 'Sale', 'Customer',
+    'SaleReturn', 'SalePayment', 'SaleItem', 'SaleTax', 'Sale', 'Customer',
+    'TaxConfig',
     'AttachmentMeta', 'Attachment', 'Feature', 'AuditLog', 'NonReturnable',
     'NonReturnableRecorder', 'Return', 'ReturnRecorder', 'StockOutItem',
     'StockOutRecorder', 'StockInItem', 'StockInRecorder', 'OrderItem', 'Order',
