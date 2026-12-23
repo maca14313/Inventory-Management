@@ -46,11 +46,22 @@ import {
 import { useAuthStore } from '@/lib/auth-store'
 import { apiFetch } from '@/lib/api'
 import { MEASUREMENTS } from '@/lib/constants'
-import { FullModal } from '@/components/ims-shared'
+import { FullModal, PaginatedCombobox } from '@/components/ims-shared'
 import SalesSection from '@/components/sales-views'
 
 const BASE = process.env.NEXT_PUBLIC_BASE_PATH || ''
 const SORTED_MEASUREMENTS = [...MEASUREMENTS].sort((a, b) => a.localeCompare(b))
+
+/** Shared advanced filters for warehouse modal-pickers: enterprise chips
+ *  (multi-enterprise viewers) — mirrors the sales view warehouse picker. */
+const WAREHOUSE_PICKER_FILTERS = (enterprisesData: any[], warehousesData: any[]) =>
+  enterprisesData.length > 1
+    ? [{
+        key: 'ent', label: 'Enterprise',
+        options: enterprisesData.map((e: any) => ({ value: String(e.id), label: e.name })),
+        match: (it: { value: string }, ov: string) => warehousesData.find((w: any) => String(w.id) === it.value)?.enterpriseId === Number(ov),
+      }]
+    : []
 
 const ICONS: Record<string, React.ComponentType<any>> = {
   LayoutDashboard, Package, Warehouse: WHIcon, Users, ShoppingCart, Tag, ClipboardCheck,
@@ -473,145 +484,6 @@ function FilterField({ label, children, width }: { label: string; children: Reac
       <Label className="text-[10px] text-muted-foreground">{label}</Label>
       <div className={width}>{children}</div>
     </div>
-  )
-}
-
-// ─── PaginatedCombobox: reusable Popover-based combobox with search + pagination.
-// Used to replace every large-data <Select> (warehouses, categories, products, suppliers,
-// enterprises, branches) so that the dropdown stays fast and usable when the list grows.
-// Style mirrors the Returns warehouse combobox (violet accent for selected).
-type ComboItem = { value: string; label: string; sublabel?: string; badge?: string }
-function PaginatedCombobox({
-  items,
-  value,
-  onChange,
-  placeholder = 'Select...',
-  allLabel,
-  allValue = '_all',
-  perPage = 10,
-  triggerClassName = '',
-  contentClassName = 'w-44',
-  disabled = false,
-  compact = false,
-}: {
-  items: ComboItem[]
-  value: string | undefined | ''
-  onChange: (value: string) => void
-  placeholder?: string
-  allLabel?: string
-  allValue?: string
-  perPage?: number
-  triggerClassName?: string
-  contentClassName?: string
-  disabled?: boolean
-  compact?: boolean
-}) {
-  const [open, setOpen] = useState(false)
-  const [search, setSearch] = useState('')
-  const [page, setPage] = useState(1)
-
-  // Resolve the currently selected item's label for the trigger button.
-  const selectedLabel = (() => {
-    if (allLabel && (value === allValue || value === '' || value === undefined)) return allLabel
-    const it = items.find(i => i.value === value)
-    if (it) return it.label
-    return ''
-  })()
-
-  const filtered = useMemo(() => {
-    const s = search.trim().toLowerCase()
-    if (!s) return items
-    return items.filter(i =>
-      i.label.toLowerCase().includes(s)
-      || (i.sublabel || '').toLowerCase().includes(s)
-      || (i.badge || '').toLowerCase().includes(s)
-    )
-  }, [items, search])
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / perPage))
-  const safePage = Math.min(page, totalPages)
-  const paged = filtered.slice((safePage - 1) * perPage, safePage * perPage)
-
-  const handlePick = (v: string) => {
-    onChange(v)
-    setOpen(false)
-    setSearch('')
-    setPage(1)
-  }
-
-  const onOpenChange = (o: boolean) => {
-    setOpen(o)
-    if (!o) { setSearch(''); setPage(1) }
-  }
-
-  const sizeCls = compact ? 'h-7 text-[11px] px-2' : 'h-8 text-xs px-2'
-
-  return (
-    <Popover open={open} onOpenChange={onOpenChange}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          role="combobox"
-          disabled={disabled}
-          className={`${sizeCls} justify-between w-full font-normal ${triggerClassName}`}
-        >
-          <span className="truncate">{selectedLabel || placeholder}</span>
-          <ChevronDown className="w-3 h-3 opacity-50 shrink-0" />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent className={`${contentClassName} p-0`} align="start">
-        {/* Sticky search */}
-        <div className="p-1.5 border-b sticky top-0 bg-popover z-10">
-          <div className="relative">
-            <Search className="w-3 h-3 text-muted-foreground absolute left-1.5 top-1/2 -translate-y-1/2" />
-            <Input
-              placeholder="Search..."
-              value={search}
-              onChange={e => { setSearch(e.target.value); setPage(1) }}
-              className="h-7 text-xs pl-6"
-            />
-          </div>
-        </div>
-        {/* Scrollable list */}
-        <div className="max-h-56 overflow-y-auto">
-          {allLabel && (
-            <button
-              type="button"
-              onClick={() => handlePick(allValue)}
-              className={`w-full text-left px-2 py-1.5 text-xs hover:bg-violet-50 dark:hover:bg-violet-500/10 ${(value === allValue || value === '' || value === undefined) ? 'bg-violet-50 dark:bg-violet-500/10 font-medium text-violet-700 dark:text-violet-400' : ''}`}
-            >
-              {allLabel}
-            </button>
-          )}
-          {paged.map(it => (
-            <button
-              key={it.value}
-              type="button"
-              onClick={() => handlePick(it.value)}
-              className={`w-full text-left px-2 py-1.5 text-xs hover:bg-violet-50 dark:hover:bg-violet-500/10 flex items-center justify-between gap-1.5 ${value === it.value ? 'bg-violet-50 dark:bg-violet-500/10 font-medium text-violet-700 dark:text-violet-400' : ''}`}
-            >
-              <span className="truncate">{it.label}</span>
-              {it.sublabel && <span className="text-[9px] text-muted-foreground font-mono shrink-0">{it.sublabel}</span>}
-              {it.badge && <span className="text-[9px] text-muted-foreground shrink-0">{it.badge}</span>}
-            </button>
-          ))}
-          {filtered.length === 0 && (
-            <div className="px-2 py-2 text-[11px] text-muted-foreground text-center">No matches.</div>
-          )}
-        </div>
-        {/* Pagination footer (only when more than 1 page) */}
-        {totalPages > 1 && (
-          <div className="flex items-center justify-between gap-1 px-1.5 py-1 border-t bg-popover">
-            <span className="text-[10px] text-muted-foreground">{safePage}/{totalPages} · {filtered.length} items</span>
-            <div className="flex items-center gap-0.5">
-              <Button size="sm" variant="outline" disabled={safePage <= 1} onClick={() => setPage(p => Math.max(1, p - 1))} className="h-5 w-5 p-0"><ChevronLeft className="w-2.5 h-2.5" /></Button>
-              <Button size="sm" variant="outline" disabled={safePage >= totalPages} onClick={() => setPage(p => Math.min(totalPages, p + 1))} className="h-5 w-5 p-0"><ChevronRight className="w-2.5 h-2.5" /></Button>
-            </div>
-          </div>
-        )}
-      </PopoverContent>
-    </Popover>
   )
 }
 
@@ -2080,10 +1952,7 @@ export default function IMSApp() {
                   />
                 </FilterField>
                 <FilterField label="Status" width="w-36">
-                  <Select value={productStatusFilter || '_all'} onValueChange={v => { setProductStatusFilter(v === '_all' ? '' : v as 'active' | 'inactive'); setProductPage(1) }}>
-                    <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                    <SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
-                  </Select>
+                  <PaginatedCombobox items={[{ value: 'active', label: "Active" }, { value: 'inactive', label: "Inactive" }]} value={productStatusFilter || '_all'} onChange={v => { setProductStatusFilter(v === '_all' ? '' : v as 'active' | 'inactive'); setProductPage(1) }} allLabel="All" placeholder="All" modalTitle="Product Status" />
                 </FilterField>
                 <FilterField label="Stock Level" width="w-auto">
                   <div className="flex items-center gap-1.5 h-8"><Switch checked={productLowOnly} onCheckedChange={v => { setProductLowOnly(v); setProductPage(1) }} className="scale-90" /><span className="text-[11px] text-muted-foreground">Low stock only</span></div>
@@ -2169,6 +2038,8 @@ export default function IMSApp() {
                   <SectionHeader icon={WHIcon}>Destination Warehouse</SectionHeader>
                   <PaginatedCombobox
                     items={warehouses.filter(w => w.isActive).map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+                    filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)}
+                    modalTitle="Select Warehouse"
                     value={registerWarehouseId ? String(registerWarehouseId) : ''}
                     onChange={v => setRegisterWarehouseId(parseInt(v))}
                     placeholder="Select warehouse..."
@@ -2195,7 +2066,7 @@ export default function IMSApp() {
                         placeholder="Condition —"
                       />
                       <div className="grid grid-cols-2 gap-2">
-                        <Select value={row.unit} onValueChange={v => { const n = [...registerRows]; n[idx] = { ...n[idx], unit: v }; setRegisterRows(n) }}><SelectTrigger className="h-8 text-xs rounded-md"><SelectValue /></SelectTrigger><SelectContent className="max-h-40">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select>
+                        <PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={row.unit} onChange={v => { const n = [...registerRows]; n[idx] = { ...n[idx], unit: v }; setRegisterRows(n) }} modalTitle="Unit of Measure" />
                         <Input type="number" min="0" value={row.quantity || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], quantity: parseInt(e.target.value) || 0 }; setRegisterRows(n) }} placeholder="Init Qty" className="h-8 text-xs rounded-md text-right" />
                       </div>
                       <div className="grid grid-cols-3 gap-2">
@@ -2238,7 +2109,7 @@ export default function IMSApp() {
                           onChange={v => { const n = [...registerRows]; n[idx] = { ...n[idx], conditionId: parseInt(v) }; setRegisterRows(n) }}
                           placeholder="—"
                         /></TableCell>
-                        <TableCell className="py-1"><Select value={row.unit} onValueChange={v => { const n = [...registerRows]; n[idx] = { ...n[idx], unit: v }; setRegisterRows(n) }}><SelectTrigger className="h-7 text-[11px] rounded-md"><SelectValue /></SelectTrigger><SelectContent className="max-h-40">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></TableCell>
+                        <TableCell className="py-1"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={row.unit} onChange={v => { const n = [...registerRows]; n[idx] = { ...n[idx], unit: v }; setRegisterRows(n) }} size="sm" modalTitle="Unit of Measure" /></TableCell>
                         <TableCell className="py-1"><Input type="number" step="0.01" value={row.price || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], price: parseFloat(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
                         <TableCell className="py-1"><Input type="number" step="0.01" value={row.cost || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], cost: parseFloat(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
                         <TableCell className="py-1"><Input type="number" value={row.reorderLevel || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], reorderLevel: parseInt(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
@@ -2296,6 +2167,8 @@ export default function IMSApp() {
           <FilterField label="Warehouse" width="w-44">
             <PaginatedCombobox
               items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+              filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)}
+              modalTitle="Filter by Warehouse"
               value={stockWarehouseFilter === '' ? '_all' : String(stockWarehouseFilter)}
               onChange={v => { setStockWarehouseFilter(v === '_all' ? '' : parseInt(v)); setStockPage(1) }}
               allLabel="All Warehouses"
@@ -2374,6 +2247,8 @@ export default function IMSApp() {
           <FilterField label="Warehouse" width="w-44">
             <PaginatedCombobox
               items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+              filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)}
+              modalTitle="Filter by Warehouse"
               value={orderWarehouseFilter === '' ? '_all' : String(orderWarehouseFilter)}
               onChange={v => setOrderWarehouseFilter(v === '_all' ? '' : parseInt(v))}
               allLabel="All Warehouses"
@@ -2381,16 +2256,10 @@ export default function IMSApp() {
             />
           </FilterField>
           <FilterField label="Status" width="w-36">
-            <Select value={orderStatusFilter || '_all'} onValueChange={v => setOrderStatusFilter(v === '_all' ? '' : v)}>
-              <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-              <SelectContent><SelectItem value="_all">All Statuses</SelectItem><SelectItem value="pending">Pending</SelectItem><SelectItem value="approved">Approved</SelectItem><SelectItem value="shipped">Shipped</SelectItem><SelectItem value="received">Received</SelectItem><SelectItem value="cancelled">Cancelled</SelectItem></SelectContent>
-            </Select>
+            <PaginatedCombobox items={[{ value: 'pending', label: "Pending" }, { value: 'approved', label: "Approved" }, { value: 'shipped', label: "Shipped" }, { value: 'received', label: "Received" }, { value: 'cancelled', label: "Cancelled" }]} value={orderStatusFilter || '_all'} onChange={v => setOrderStatusFilter(v === '_all' ? '' : v)} allLabel="All Statuses" placeholder="All" modalTitle="Order Status" />
           </FilterField>
           <FilterField label="Type" width="w-36">
-            <Select value={orderTypeFilter || '_all'} onValueChange={v => setOrderTypeFilter(v === '_all' ? '' : v as 'purchase' | 'sales')}>
-              <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-              <SelectContent><SelectItem value="_all">All Types</SelectItem><SelectItem value="purchase">Purchase</SelectItem><SelectItem value="sales">Sales</SelectItem></SelectContent>
-            </Select>
+            <PaginatedCombobox items={[{ value: 'purchase', label: "Purchase" }, { value: 'sales', label: "Sales" }]} value={orderTypeFilter || '_all'} onChange={v => setOrderTypeFilter(v === '_all' ? '' : v as 'purchase' | 'sales')} allLabel="All Types" placeholder="All" modalTitle="Order Type" />
           </FilterField>
           <FilterField label="Attachment Content" width="w-48"><div className="relative"><Paperclip className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Title, file name, meta key/value..." value={orderAttSearch} onChange={e => setOrderAttSearch(e.target.value)} className="h-8 text-xs pl-7" /></div></FilterField>
         </FilterPanel>
@@ -2518,10 +2387,10 @@ export default function IMSApp() {
           <FilterField label="Search" width="w-48">
             <div className="relative"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Title, file name, desc..." value={attFilterSearch} onChange={e => { setAttFilterSearch(e.target.value); setAttPage(1) }} className="h-8 text-xs pl-7" /></div>
           </FilterField>
-          <FilterField label="Entity Type" width="w-40"><Select value={attFilterEntityType || '_all'} onValueChange={v => { setAttFilterEntityType(v === '_all' ? '' : v); setAttPage(1) }}><SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger><SelectContent><SelectItem value="_all">All Types</SelectItem>{ATTACHMENT_ENTITY_TYPES.map(et => <SelectItem key={et.key} value={et.key}>{et.label}</SelectItem>)}</SelectContent></Select></FilterField>
+          <FilterField label="Entity Type" width="w-40"><PaginatedCombobox items={ATTACHMENT_ENTITY_TYPES.map(et => ({ value: et.key, label: et.label }))} value={attFilterEntityType || '_all'} onChange={v => { setAttFilterEntityType(v === '_all' ? '' : v); setAttPage(1) }} allLabel="All Types" placeholder="All" modalTitle="Entity Type" /></FilterField>
           <FilterField label="Branch" width="w-40"><PaginatedCombobox items={branches.map(br => ({ value: String(br.id), label: br.name, sublabel: br.code }))} value={attFilterBranchId === '' ? '_all' : String(attFilterBranchId)} onChange={v => { setAttFilterBranchId(v === '_all' ? '' : parseInt(v)); setAttPage(1) }} allLabel="All Branches" placeholder="All" /></FilterField>
-          <FilterField label="Warehouse" width="w-40"><PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))} value={attFilterWarehouseId === '' ? '_all' : String(attFilterWarehouseId)} onChange={v => { setAttFilterWarehouseId(v === '_all' ? '' : parseInt(v)); setAttPage(1) }} allLabel="All Warehouses" placeholder="All" /></FilterField>
-          <FilterField label="File Kind" width="w-32"><Select value={attFilterIsImage || '_all'} onValueChange={v => { setAttFilterIsImage(v === '_all' ? '' : v as 'true' | 'false'); setAttPage(1) }}><SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger><SelectContent><SelectItem value="_all">All Files</SelectItem><SelectItem value="true">Images Only</SelectItem><SelectItem value="false">Non-Images</SelectItem></SelectContent></Select></FilterField>
+          <FilterField label="Warehouse" width="w-40"><PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Filter by Warehouse" value={attFilterWarehouseId === '' ? '_all' : String(attFilterWarehouseId)} onChange={v => { setAttFilterWarehouseId(v === '_all' ? '' : parseInt(v)); setAttPage(1) }} allLabel="All Warehouses" placeholder="All" /></FilterField>
+          <FilterField label="File Kind" width="w-32"><PaginatedCombobox items={[{ value: 'true', label: "Images Only" }, { value: 'false', label: "Non-Images" }]} value={attFilterIsImage || '_all'} onChange={v => { setAttFilterIsImage(v === '_all' ? '' : v as 'true' | 'false'); setAttPage(1) }} allLabel="All Files" placeholder="All" modalTitle="File Kind" /></FilterField>
           <FilterField label="Meta Key" width="w-36"><Input value={attFilterMetaKey} onChange={e => { setAttFilterMetaKey(e.target.value); setAttPage(1) }} placeholder="e.g. batch" className="h-8 text-xs" /></FilterField>
           <FilterField label="Meta Value" width="w-36"><Input value={attFilterMetaValue} onChange={e => { setAttFilterMetaValue(e.target.value); setAttPage(1) }} placeholder="e.g. B-001" className="h-8 text-xs" /></FilterField>
           <FilterField label="Date From" width="w-32"><CustomDatePicker compact value={attFilterDateFrom} onChange={v => { setAttFilterDateFrom(v); setAttPage(1) }} /></FilterField>
@@ -2669,12 +2538,7 @@ export default function IMSApp() {
                 <span className="text-[11px] text-muted-foreground">Page {safePage} of {totalPages} • {filtered.length} total</span>
                 <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                   <span>Per page:</span>
-                  <Select value={String(attPerPage)} onValueChange={v => { setAttPerPage(parseInt(v)); setAttPage(1) }}>
-                    <SelectTrigger className="h-7 w-[72px] text-xs"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {[10, 20, 50, 100].map(n => <SelectItem key={n} value={String(n)}>{n}</SelectItem>)}
-                    </SelectContent>
-                  </Select>
+                  <div className="w-[80px]"><PaginatedCombobox items={[10, 20, 50, 100].map(n => ({ value: String(n), label: String(n) }))} value={String(attPerPage)} onChange={v => { setAttPerPage(parseInt(v)); setAttPage(1) }} size="sm" modalTitle="Rows Per Page" /></div>
                 </div>
               </div>
               <div className="flex items-center gap-1">
@@ -2711,12 +2575,14 @@ export default function IMSApp() {
           <FilterField label="Date To" width="w-32"><CustomDatePicker compact value={stockInFilterDateTo} onChange={v => { setStockInFilterDateTo(v); setStockInRecPage(1) }} /></FilterField>
           <FilterField label="Warehouse" width="w-44"><PaginatedCombobox
             items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+            filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)}
+            modalTitle="Filter by Warehouse"
             value={stockInFilterWarehouse === '' ? '_all' : String(stockInFilterWarehouse)}
             onChange={v => { setStockInFilterWarehouse(v === '_all' ? '' : parseInt(v)); setStockInRecPage(1) }}
             allLabel="All Warehouses"
             placeholder="All"
           /></FilterField>
-          <FilterField label="Status" width="w-32"><Select value={stockInFilterStatus || '_all'} onValueChange={v => { setStockInFilterStatus(v === '_all' ? '' : v); setStockInRecPage(1) }}><SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger><SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="pending">Pending</SelectItem><SelectItem value="submitted">Submitted</SelectItem></SelectContent></Select></FilterField>
+          <FilterField label="Status" width="w-32"><PaginatedCombobox items={[{ value: 'pending', label: "Pending" }, { value: 'submitted', label: "Submitted" }]} value={stockInFilterStatus || '_all'} onChange={v => { setStockInFilterStatus(v === '_all' ? '' : v); setStockInRecPage(1) }} allLabel="All" placeholder="All" modalTitle="Stock-In Status" /></FilterField>
           <FilterField label="Supplier" width="w-40"><Input value={stockInFilterPerson} onChange={e => { setStockInFilterPerson(e.target.value); setStockInRecPage(1) }} placeholder="Search name..." className="h-8 text-xs" /></FilterField>
           <FilterField label="Condition" width="w-44">
             <PaginatedCombobox
@@ -2867,7 +2733,7 @@ export default function IMSApp() {
                             />
                             <div className="grid grid-cols-3 gap-1.5">
                               <Input type="number" min={1} value={sel.qty || 1} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], qty: parseInt(e.target.value) || 1 } as any }))} placeholder="Qty" className="h-7 text-[11px] text-right" />
-                              <Select value={sel.unit || 'pcs'} onValueChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } as any }))}><SelectTrigger className="h-7 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select>
+                              <PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={sel.unit || 'pcs'} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } as any }))} size="sm" modalTitle="Unit of Measure" />
                               <Input type="number" step="0.01" min={0} value={sel.costPerUnit || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], costPerUnit: parseFloat(e.target.value) || 0 } as any }))} placeholder="Cost/U" className="h-7 text-[11px] text-right" />
                             </div>
                             <PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={sel.conditionId ? String(sel.conditionId) : ''} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], conditionId: parseInt(v) } as any }))} placeholder="Condition —" compact contentClassName="w-56" />
@@ -2889,7 +2755,7 @@ export default function IMSApp() {
                               />
                             </TableCell>
                             <TableCell className="py-0.5"><Input type="number" min={1} value={sel.qty || 1} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], qty: parseInt(e.target.value) || 1 } as any }))} className="h-5 text-[11px] w-20 text-right" /></TableCell>
-                            <TableCell className="py-0.5"><Select value={sel.unit || 'pcs'} onValueChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } as any }))}><SelectTrigger className="h-5 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></TableCell>
+                            <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={sel.unit || 'pcs'} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } as any }))} size="xs" modalTitle="Unit of Measure" /></TableCell>
                             <TableCell className="py-0.5"><Input type="number" step="0.01" min={0} value={sel.costPerUnit || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], costPerUnit: parseFloat(e.target.value) || 0 } as any }))} className="h-5 text-[11px] w-20 text-right" /></TableCell>
                             <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={sel.conditionId ? String(sel.conditionId) : ''} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], conditionId: parseInt(v) } as any }))} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
                             <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem || !sel.productId} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!sel.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }; if (!sel.qty || sel.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: sel.productId, warehouseId: r.warehouseId, quantity: sel.qty, unit: sel.unit || 'pcs', costPerUnit: sel.costPerUnit || 0, notes: '', conditionId: sel.conditionId ?? null }); setStockInPickInputs(prev => { const n = { ...prev }; delete n['_selected']; return n }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
@@ -2907,7 +2773,7 @@ export default function IMSApp() {
                                 <div className="text-[11px]"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></div>
                                 <div className="grid grid-cols-3 gap-1.5">
                                   <Input type="number" min={1} value={inp.qty} onChange={e => updateInRowInput(prod.id, { qty: parseInt(e.target.value) || 1 })} placeholder="Qty" className="h-6 text-[11px] text-right" />
-                                  <Select value={inp.unit} onValueChange={v => updateInRowInput(prod.id, { unit: v })}><SelectTrigger className="h-6 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select>
+                                  <PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={inp.unit} onChange={v => updateInRowInput(prod.id, { unit: v })} size="sm" modalTitle="Unit of Measure" />
                                   <Input type="number" step="0.01" min={0} value={inp.costPerUnit || ''} onChange={e => updateInRowInput(prod.id, { costPerUnit: parseFloat(e.target.value) || 0 })} placeholder="Cost/U" className="h-6 text-[11px] text-right" />
                                 </div>
                                 <PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={inp.conditionId ? String(inp.conditionId) : ''} onChange={v => updateInRowInput(prod.id, { conditionId: parseInt(v) })} placeholder="Condition —" compact contentClassName="w-56" />
@@ -2922,7 +2788,7 @@ export default function IMSApp() {
                               return (<TableRow key={prod.id}>
                                 <TableCell className="py-0.5 text-[11px]"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></TableCell>
                                 <TableCell className="py-0.5"><Input type="number" min={1} value={inp.qty} onChange={e => updateInRowInput(prod.id, { qty: parseInt(e.target.value) || 1 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
-                                <TableCell className="py-0.5"><Select value={inp.unit} onValueChange={v => updateInRowInput(prod.id, { unit: v })}><SelectTrigger className="h-5 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></TableCell>
+                                <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={inp.unit} onChange={v => updateInRowInput(prod.id, { unit: v })} size="xs" modalTitle="Unit of Measure" /></TableCell>
                                 <TableCell className="py-0.5"><Input type="number" step="0.01" min={0} value={inp.costPerUnit || ''} onChange={e => updateInRowInput(prod.id, { costPerUnit: parseFloat(e.target.value) || 0 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
                                 <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={inp.conditionId ? String(inp.conditionId) : ''} onChange={v => updateInRowInput(prod.id, { conditionId: parseInt(v) })} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
                                 <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: prod.id, warehouseId: r.warehouseId, quantity: inp.qty, unit: inp.unit, costPerUnit: inp.costPerUnit || 0, notes: inp.notes || '', conditionId: inp.conditionId ?? null }); updateInRowInput(prod.id, { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
@@ -2962,12 +2828,14 @@ export default function IMSApp() {
           <FilterField label="Date To" width="w-32"><CustomDatePicker compact value={stockOutFilterDateTo} onChange={v => { setStockOutFilterDateTo(v); setStockOutRecPage(1) }} /></FilterField>
           <FilterField label="Warehouse" width="w-44"><PaginatedCombobox
             items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+            filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)}
+            modalTitle="Filter by Warehouse"
             value={stockOutFilterWarehouse === '' ? '_all' : String(stockOutFilterWarehouse)}
             onChange={v => { setStockOutFilterWarehouse(v === '_all' ? '' : parseInt(v)); setStockOutRecPage(1) }}
             allLabel="All Warehouses"
             placeholder="All"
           /></FilterField>
-          <FilterField label="Status" width="w-32"><Select value={stockOutFilterStatus || '_all'} onValueChange={v => { setStockOutFilterStatus(v === '_all' ? '' : v); setStockOutRecPage(1) }}><SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger><SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="pending">Pending</SelectItem><SelectItem value="partial_return">Partial Return</SelectItem><SelectItem value="returned">Returned</SelectItem></SelectContent></Select></FilterField>
+          <FilterField label="Status" width="w-32"><PaginatedCombobox items={[{ value: 'pending', label: "Pending" }, { value: 'partial_return', label: "Partial Return" }, { value: 'returned', label: "Returned" }]} value={stockOutFilterStatus || '_all'} onChange={v => { setStockOutFilterStatus(v === '_all' ? '' : v); setStockOutRecPage(1) }} allLabel="All" placeholder="All" modalTitle="Stock-Out Status" /></FilterField>
           <FilterField label="Person" width="w-40"><Input value={stockOutFilterPerson} onChange={e => { setStockOutFilterPerson(e.target.value); setStockOutRecPage(1) }} placeholder="Search name..." className="h-8 text-xs" /></FilterField>
           <FilterField label="Condition" width="w-44">
             <PaginatedCombobox
@@ -3116,7 +2984,7 @@ export default function IMSApp() {
                             />
                             <div className="grid grid-cols-3 gap-1.5">
                               <Input type="number" min={1} max={sel.productId ? getAvailableStock(sel.productId, r.warehouseId) : undefined} value={sel.qty || 1} onChange={e => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], qty: parseInt(e.target.value) || 1 } }))} placeholder="Qty" className="h-7 text-[11px] text-right" />
-                              <Select value={sel.unit || 'pcs'} onValueChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } }))}><SelectTrigger className="h-7 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select>
+                              <PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={sel.unit || 'pcs'} onChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } }))} size="sm" modalTitle="Unit of Measure" />
                               <div className="flex items-center justify-center gap-1"><Switch checked={sel.isReturnable || false} onCheckedChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], isReturnable: v } }))} className="scale-75" /><span className="text-[9px] text-muted-foreground">Ret</span></div>
                             </div>
                             {sel.isReturnable && <CustomDatePicker value={sel.returnDeadline || ''} onChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], returnDeadline: v } }))} />}
@@ -3140,7 +3008,7 @@ export default function IMSApp() {
                             </TableCell>
                             <TableCell className="py-0.5 text-[11px] text-right font-mono">{sel.productId ? <span className={getAvailableStock(sel.productId, r.warehouseId) > 0 ? 'text-emerald-600' : 'text-red-500'}>{getAvailableStock(sel.productId, r.warehouseId)}</span> : '—'}</TableCell>
                             <TableCell className="py-0.5"><Input type="number" min={1} max={sel.productId ? getAvailableStock(sel.productId, r.warehouseId) : undefined} value={sel.qty || 1} onChange={e => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], qty: parseInt(e.target.value) || 1 } }))} className="h-5 text-[11px] w-20 text-right" /></TableCell>
-                            <TableCell className="py-0.5"><Select value={sel.unit || 'pcs'} onValueChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } }))}><SelectTrigger className="h-5 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></TableCell>
+                            <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={sel.unit || 'pcs'} onChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } }))} size="xs" modalTitle="Unit of Measure" /></TableCell>
                             <TableCell className="py-0.5 text-center"><Switch checked={sel.isReturnable || false} onCheckedChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], isReturnable: v } }))} className="scale-75" /></TableCell>
                             <TableCell className="py-0.5">{sel.isReturnable ? <CustomDatePicker value={sel.returnDeadline || ''} onChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], returnDeadline: v } }))} /> : <span className="text-[10px] text-muted-foreground">—</span>}</TableCell>
                             <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={sel.conditionId ? String(sel.conditionId) : ''} onChange={v => setStockOutPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], conditionId: parseInt(v) } }))} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
@@ -3159,7 +3027,7 @@ export default function IMSApp() {
                                 <div className="flex items-center justify-between gap-2"><div className="text-[11px] min-w-0"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></div><span className={`text-[11px] font-mono font-semibold shrink-0 ${stk > 0 ? 'text-emerald-600' : 'text-red-500'}`}>{stk}</span></div>
                                 <div className="grid grid-cols-3 gap-1.5">
                                   <Input type="number" min={1} max={stk} value={inp.qty} onChange={e => updateRowInput(prod.id, { qty: parseInt(e.target.value) || 1 })} placeholder="Qty" className="h-6 text-[11px] text-right" />
-                                  <Select value={inp.unit} onValueChange={v => updateRowInput(prod.id, { unit: v })}><SelectTrigger className="h-6 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select>
+                                  <PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={inp.unit} onChange={v => updateRowInput(prod.id, { unit: v })} size="sm" modalTitle="Unit of Measure" />
                                   <div className="flex items-center justify-center gap-1"><Switch checked={inp.isReturnable} onCheckedChange={v => updateRowInput(prod.id, { isReturnable: v })} className="scale-75" /><span className="text-[9px] text-muted-foreground">Ret</span></div>
                                 </div>
                                 {inp.isReturnable && <CustomDatePicker value={inp.returnDeadline} onChange={v => updateRowInput(prod.id, { returnDeadline: v })} />}
@@ -3176,7 +3044,7 @@ export default function IMSApp() {
                                 <TableCell className="py-0.5 text-[11px]"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></TableCell>
                                 <TableCell className="py-0.5 text-[11px] text-right font-mono"><span className={stk > 0 ? 'text-emerald-600' : 'text-red-500'}>{stk}</span></TableCell>
                                 <TableCell className="py-0.5"><Input type="number" min={1} max={stk} value={inp.qty} onChange={e => updateRowInput(prod.id, { qty: parseInt(e.target.value) || 1 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
-                                <TableCell className="py-0.5"><Select value={inp.unit} onValueChange={v => updateRowInput(prod.id, { unit: v })}><SelectTrigger className="h-5 text-[11px]"><SelectValue /></SelectTrigger><SelectContent className="max-h-36">{SORTED_MEASUREMENTS.map(m => <SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></TableCell>
+                                <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={inp.unit} onChange={v => updateRowInput(prod.id, { unit: v })} size="xs" modalTitle="Unit of Measure" /></TableCell>
                                 <TableCell className="py-0.5 text-center"><Switch checked={inp.isReturnable} onCheckedChange={v => updateRowInput(prod.id, { isReturnable: v })} className="scale-75" /></TableCell>
                                 <TableCell className="py-0.5">{inp.isReturnable ? <CustomDatePicker value={inp.returnDeadline} onChange={v => updateRowInput(prod.id, { returnDeadline: v })} /> : <span className="text-[10px] text-muted-foreground">—</span>}</TableCell>
                                 <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={inp.conditionId ? String(inp.conditionId) : ''} onChange={v => updateRowInput(prod.id, { conditionId: parseInt(v) })} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
@@ -3276,10 +3144,7 @@ export default function IMSApp() {
               <FilterField label="Out Date To" width="w-32"><CustomDatePicker compact value={returnsFilterDateTo} onChange={v => { setReturnsFilterDateTo(v); setReturnsPage(1) }} /></FilterField>
               <FilterField label="Recorder Code" width="w-40"><Input value={returnsFilterRecorder} onChange={e => { setReturnsFilterRecorder(e.target.value); setReturnsPage(1) }} placeholder="SOUT-..." className="h-8 text-xs" /></FilterField>
               <FilterField label="Return Progress" width="w-40">
-                <Select value={returnsFilterProgress || '_all'} onValueChange={v => { setReturnsFilterProgress(v === '_all' ? '' : v as 'none' | 'partial' | 'full'); setReturnsPage(1) }}>
-                  <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                  <SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="none">Not started</SelectItem><SelectItem value="partial">Partial</SelectItem><SelectItem value="full">Fully returned</SelectItem></SelectContent>
-                </Select>
+                <PaginatedCombobox items={[{ value: 'none', label: "Not started" }, { value: 'partial', label: "Partial" }, { value: 'full', label: "Fully returned" }]} value={returnsFilterProgress || '_all'} onChange={v => { setReturnsFilterProgress(v === '_all' ? '' : v as 'none' | 'partial' | 'full'); setReturnsPage(1) }} allLabel="All" placeholder="All" modalTitle="Return Progress" />
               </FilterField>
               <FilterField label="Attachment Content" width="w-48"><div className="relative"><Paperclip className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Title, file name, meta key/value..." value={returnsAttSearch} onChange={e => { setReturnsAttSearch(e.target.value); setReturnsPage(1) }} className="h-8 text-xs pl-7" /></div></FilterField>
             </FilterPanel>
@@ -3593,10 +3458,7 @@ export default function IMSApp() {
               <FilterField label="Out Date To" width="w-32"><CustomDatePicker compact value={nonRetFilterDateTo} onChange={v => { setNonRetFilterDateTo(v); setNonRetPage(1) }} /></FilterField>
               <FilterField label="Recorder Code" width="w-40"><Input value={nonRetFilterRecorder} onChange={e => { setNonRetFilterRecorder(e.target.value); setNonRetPage(1) }} placeholder="SOUT-..." className="h-8 text-xs" /></FilterField>
               <FilterField label="Progress" width="w-40">
-                <Select value={nonRetFilterProgress || '_all'} onValueChange={v => { setNonRetFilterProgress(v === '_all' ? '' : v as 'none' | 'partial' | 'full'); setNonRetPage(1) }}>
-                  <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                  <SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="none">Not started</SelectItem><SelectItem value="partial">Partial</SelectItem><SelectItem value="full">Fully resolved</SelectItem></SelectContent>
-                </Select>
+                <PaginatedCombobox items={[{ value: 'none', label: "Not started" }, { value: 'partial', label: "Partial" }, { value: 'full', label: "Fully resolved" }]} value={nonRetFilterProgress || '_all'} onChange={v => { setNonRetFilterProgress(v === '_all' ? '' : v as 'none' | 'partial' | 'full'); setNonRetPage(1) }} allLabel="All" placeholder="All" modalTitle="Non-Returnable Progress" />
               </FilterField>
               <FilterField label="Reason" width="w-48">
                 <PaginatedCombobox
@@ -4205,7 +4067,7 @@ export default function IMSApp() {
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Shield}>Role</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={Shield}>Role</IconLabel><Select value={dlgData.role || undefined} onValueChange={v=>setDlgData({...dlgData,role:v})}><SelectTrigger className="h-8 text-sm rounded-md"><SelectValue placeholder="Select..." /></SelectTrigger><SelectContent>{(MANAGEABLE_ROLES[role!]||[]).map(r=><SelectItem key={r} value={r}>{ROLE_LABELS[r]}</SelectItem>)}</SelectContent></Select></div>
+                  <div className="space-y-1"><IconLabel icon={Shield}>Role</IconLabel><PaginatedCombobox items={(MANAGEABLE_ROLES[role!]||[]).map(r => ({ value: r, label: ROLE_LABELS[r] }))} value={dlgData.role || undefined} onChange={v=>setDlgData({...dlgData,role:v})} placeholder="Select..." triggerClassName="text-sm" modalTitle="Role" /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Users}>Identity</SectionHeader>
@@ -4229,7 +4091,7 @@ export default function IMSApp() {
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Box}>Measurement</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><Select value={dlgData.unit||'pcs'} onValueChange={v=>setDlgData({...dlgData,unit:v})}><SelectTrigger className="h-8 text-sm rounded-md"><SelectValue /></SelectTrigger><SelectContent className="max-h-60">{SORTED_MEASUREMENTS.map(m=><SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></div>
+                  <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={dlgData.unit||'pcs'} onChange={v=>setDlgData({...dlgData,unit:v})} triggerClassName="text-sm" modalTitle="Unit of Measure" /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={TrendingUp}>Pricing</SectionHeader>
@@ -4251,7 +4113,7 @@ export default function IMSApp() {
                   <div className="space-y-1"><IconLabel icon={Tag}>Product Name</IconLabel><Input value={dlgData.name||''} onChange={e=>setDlgData({...dlgData,name:e.target.value})} placeholder="e.g. Wireless Mouse" className="h-8 text-sm rounded-md" /></div>
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1"><IconLabel icon={Hash}>SKU</IconLabel><Input value={dlgData.sku||''} onChange={e=>setDlgData({...dlgData,sku:e.target.value})} placeholder="e.g. ITEM-001" className="h-8 text-sm rounded-md" /></div>
-                    <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><Select value={dlgData.unit||'pcs'} onValueChange={v=>setDlgData({...dlgData,unit:v})}><SelectTrigger className="h-8 text-sm rounded-md"><SelectValue /></SelectTrigger><SelectContent className="max-h-60">{SORTED_MEASUREMENTS.map(m=><SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></div>
+                    <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={dlgData.unit||'pcs'} onChange={v=>setDlgData({...dlgData,unit:v})} triggerClassName="text-sm" modalTitle="Unit of Measure" /></div>
                   </div>
                   <div className="space-y-1"><IconLabel icon={Tag}>Category</IconLabel><PaginatedCombobox items={categories.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={dlgData.categoryId ? String(dlgData.categoryId) : ''} onChange={v=>setDlgData({...dlgData,categoryId:parseInt(v)})} placeholder="Select category..." /></div>
                 </div>
@@ -4265,7 +4127,7 @@ export default function IMSApp() {
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={WHIcon}>Stock Registration</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
+                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Select Warehouse" value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
                   <div className="space-y-1"><IconLabel icon={ArrowUpFromLine}>Initial Quantity</IconLabel><Input type="number" min="0" value={dlgData.quantity||''} onChange={e=>setDlgData({...dlgData,quantity:parseInt(e.target.value)||0})} placeholder="Enter quantity..." className="h-8 text-sm rounded-md" /></div>
                   <div className="space-y-1"><IconLabel icon={ClipboardCheck}>Condition</IconLabel><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={dlgData.conditionId ? String(dlgData.conditionId) : ''} onChange={v=>setDlgData({...dlgData,conditionId:parseInt(v)})} placeholder="Condition —" /></div>
                 </div>
@@ -4312,7 +4174,7 @@ export default function IMSApp() {
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={WHIcon}>Warehouse</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
+                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Select Warehouse" value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={ArrowUpFromLine}>Quantity In</SectionHeader>
@@ -4326,11 +4188,11 @@ export default function IMSApp() {
               {dlgType === 'order' && <>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={ShoppingCart}>Type</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={ShoppingCart}>Type</IconLabel><Select value={dlgData.type||'purchase'} onValueChange={v=>setDlgData({...dlgData,type:v})}><SelectTrigger className="h-8 text-sm rounded-md"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="purchase">Purchase</SelectItem><SelectItem value="sales">Sales</SelectItem></SelectContent></Select></div>
+                  <div className="space-y-1"><IconLabel icon={ShoppingCart}>Type</IconLabel><PaginatedCombobox items={[{ value: 'purchase', label: "Purchase" }, { value: 'sales', label: "Sales" }]} value={dlgData.type||'purchase'} onChange={v=>setDlgData({...dlgData,type:v})} triggerClassName="text-sm" modalTitle="Order Type" /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={WHIcon}>Destination</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select..." /></div>
+                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Select Warehouse" value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select..." /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={FileText}>Notes</SectionHeader>
@@ -4354,7 +4216,7 @@ export default function IMSApp() {
               {dlgType === 'stockOut' && <>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={WHIcon}>Warehouse</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select..." /></div>
+                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Select Warehouse" value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select..." /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Users}>Person</SectionHeader>
@@ -4400,7 +4262,7 @@ export default function IMSApp() {
                   <SectionHeader icon={Hash}>Quantity</SectionHeader>
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1"><IconLabel icon={Hash}>Quantity</IconLabel><Input type="number" value={dlgData.quantity||''} onChange={e=>setDlgData({...dlgData,quantity:parseInt(e.target.value)||0})} className="h-8 text-sm rounded-md" /></div>
-                    <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><Select value={dlgData.unit||'pcs'} onValueChange={v=>setDlgData({...dlgData,unit:v})}><SelectTrigger className="h-8 text-sm rounded-md"><SelectValue /></SelectTrigger><SelectContent className="max-h-60">{SORTED_MEASUREMENTS.map(m=><SelectItem key={m} value={m}>{m}</SelectItem>)}</SelectContent></Select></div>
+                    <div className="space-y-1"><IconLabel icon={Box}>Unit</IconLabel><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={dlgData.unit||'pcs'} onChange={v=>setDlgData({...dlgData,unit:v})} triggerClassName="text-sm" modalTitle="Unit of Measure" /></div>
                   </div>
                   <div className="space-y-1"><IconLabel icon={ClipboardCheck}>Condition</IconLabel><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={dlgData.conditionId ? String(dlgData.conditionId) : ''} onChange={v=>setDlgData({...dlgData,conditionId:parseInt(v)})} placeholder="Condition —" /></div>
                 </div>
@@ -4479,7 +4341,7 @@ export default function IMSApp() {
               {dlgType === 'stockInRecorder' && <>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={WHIcon}>Warehouse</SectionHeader>
-                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
+                  <div className="space-y-1"><IconLabel icon={WHIcon}>Warehouse</IconLabel><PaginatedCombobox items={warehouses.filter(w=>w.isActive).map(w=>({value:String(w.id),label:w.name,sublabel:w.code}))} filters={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses)} modalTitle="Select Warehouse" value={dlgData.warehouseId ? String(dlgData.warehouseId) : ''} onChange={v=>setDlgData({...dlgData,warehouseId:parseInt(v)})} placeholder="Select warehouse..." /></div>
                 </div>
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Truck}>Supplier</SectionHeader>
@@ -4939,16 +4801,10 @@ export default function IMSApp() {
                           <Input type="date" value={groupReturnDlg.filterDateTo} onChange={e => setGroupReturnDlg(s => ({ ...s, filterDateTo: e.target.value, availPage: 1 }))} className="h-8 text-xs" />
                         </FilterField>
                         <FilterField label="Return Progress" width="w-40">
-                          <Select value={groupReturnDlg.filterProgress || '_all'} onValueChange={v => setGroupReturnDlg(s => ({ ...s, filterProgress: v === '_all' ? '' : v as 'none' | 'partial' | 'full', availPage: 1 }))}>
-                            <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                            <SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="none">Not started</SelectItem><SelectItem value="partial">Partial</SelectItem><SelectItem value="full">Fully returned</SelectItem></SelectContent>
-                          </Select>
+                          <PaginatedCombobox items={[{ value: 'none', label: "Not started" }, { value: 'partial', label: "Partial" }, { value: 'full', label: "Fully returned" }]} value={groupReturnDlg.filterProgress || '_all'} onChange={v => setGroupReturnDlg(s => ({ ...s, filterProgress: v === '_all' ? '' : v as 'none' | 'partial' | 'full', availPage: 1 }))} allLabel="All" placeholder="All" modalTitle="Return Progress" />
                         </FilterField>
                         <FilterField label="Flagged Status" width="w-44">
-                          <Select value={groupReturnDlg.filterFlagged || '_all'} onValueChange={v => setGroupReturnDlg(s => ({ ...s, filterFlagged: v === '_all' ? '' : v as 'flagged' | 'not_flagged', availPage: 1 }))}>
-                            <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                            <SelectContent><SelectItem value="_all">All (both tabs)</SelectItem><SelectItem value="flagged">Should be returned</SelectItem><SelectItem value="not_flagged">Other stock-outs</SelectItem></SelectContent>
-                          </Select>
+                          <PaginatedCombobox items={[{ value: 'flagged', label: "Should be returned" }, { value: 'not_flagged', label: "Other stock-outs" }]} value={groupReturnDlg.filterFlagged || '_all'} onChange={v => setGroupReturnDlg(s => ({ ...s, filterFlagged: v === '_all' ? '' : v as 'flagged' | 'not_flagged', availPage: 1 }))} allLabel="All (both tabs)" placeholder="All" modalTitle="Flagged Status" />
                         </FilterField>
                       </FilterPanel>
                     )
@@ -5260,16 +5116,10 @@ export default function IMSApp() {
                           <Input type="date" value={groupNonRetDlg.filterDateTo} onChange={e => setGroupNonRetDlg(s => ({ ...s, filterDateTo: e.target.value, availPage: 1 }))} className="h-8 text-xs" />
                         </FilterField>
                         <FilterField label="Progress" width="w-40">
-                          <Select value={groupNonRetDlg.filterProgress || '_all'} onValueChange={v => setGroupNonRetDlg(s => ({ ...s, filterProgress: v === '_all' ? '' : v as 'none' | 'partial' | 'full', availPage: 1 }))}>
-                            <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                            <SelectContent><SelectItem value="_all">All</SelectItem><SelectItem value="none">Not started</SelectItem><SelectItem value="partial">Partial</SelectItem><SelectItem value="full">Fully resolved</SelectItem></SelectContent>
-                          </Select>
+                          <PaginatedCombobox items={[{ value: 'none', label: "Not started" }, { value: 'partial', label: "Partial" }, { value: 'full', label: "Fully resolved" }]} value={groupNonRetDlg.filterProgress || '_all'} onChange={v => setGroupNonRetDlg(s => ({ ...s, filterProgress: v === '_all' ? '' : v as 'none' | 'partial' | 'full', availPage: 1 }))} allLabel="All" placeholder="All" modalTitle="Non-Returnable Progress" />
                         </FilterField>
                         <FilterField label="Flagged Status" width="w-40">
-                          <Select value={groupNonRetDlg.filterFlagged || '_all'} onValueChange={v => setGroupNonRetDlg(s => ({ ...s, filterFlagged: v === '_all' ? '' : v as 'flagged' | 'not_flagged', availPage: 1 }))}>
-                            <SelectTrigger className="h-8 text-xs"><SelectValue placeholder="All" /></SelectTrigger>
-                            <SelectContent><SelectItem value="_all">All (both tabs)</SelectItem><SelectItem value="flagged">Should be returned</SelectItem><SelectItem value="not_flagged">Other stock-outs</SelectItem></SelectContent>
-                          </Select>
+                          <PaginatedCombobox items={[{ value: 'flagged', label: "Should be returned" }, { value: 'not_flagged', label: "Other stock-outs" }]} value={groupNonRetDlg.filterFlagged || '_all'} onChange={v => setGroupNonRetDlg(s => ({ ...s, filterFlagged: v === '_all' ? '' : v as 'flagged' | 'not_flagged', availPage: 1 }))} allLabel="All (both tabs)" placeholder="All" modalTitle="Flagged Status" />
                         </FilterField>
                       </FilterPanel>
                     )
@@ -5460,7 +5310,7 @@ export default function IMSApp() {
               <div className="space-y-1"><Label className="text-xs font-medium">Title</Label><Input value={attUpload.title} onChange={e => setAttUpload(s => ({ ...s, title: e.target.value }))} placeholder="Optional title..." className="h-8 text-sm" /></div>
               <div className="space-y-1"><Label className="text-xs font-medium">Description</Label><Textarea value={attUpload.description} onChange={e => setAttUpload(s => ({ ...s, description: e.target.value }))} placeholder="Optional description..." className="h-8 text-sm min-h-[50px]" /></div>
               <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1"><Label className="text-xs font-medium">Entity Type</Label><Select value={attUpload.entityType} onValueChange={v => setAttUpload(s => ({ ...s, entityType: v }))}><SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger><SelectContent>{ATTACHMENT_ENTITY_TYPES.map(et => <SelectItem key={et.key} value={et.key}>{et.label}</SelectItem>)}</SelectContent></Select></div>
+                <div className="space-y-1"><Label className="text-xs font-medium">Entity Type</Label><PaginatedCombobox items={ATTACHMENT_ENTITY_TYPES.map(et => ({ value: et.key, label: et.label }))} value={attUpload.entityType} onChange={v => setAttUpload(s => ({ ...s, entityType: v }))} modalTitle="Entity Type" /></div>
                 <div className="space-y-1"><Label className="text-xs font-medium">Entity ID {attUpload.entityType === 'standalone' && '(n/a)'}</Label><Input value={attUpload.entityId} onChange={e => setAttUpload(s => ({ ...s, entityId: e.target.value }))} placeholder="Record ID..." disabled={attUpload.entityType === 'standalone'} className="h-8 text-sm" /></div>
               </div>
               {role === 'super_admin' && (
@@ -5527,7 +5377,7 @@ export default function IMSApp() {
               <div className="space-y-1"><Label className="text-xs font-medium">Title</Label><Input value={attEdit.title} onChange={e => setAttEdit(s => ({ ...s, title: e.target.value }))} className="h-8 text-sm" /></div>
               <div className="space-y-1"><Label className="text-xs font-medium">Description</Label><Textarea value={attEdit.description} onChange={e => setAttEdit(s => ({ ...s, description: e.target.value }))} className="h-8 text-sm min-h-[50px]" /></div>
               <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1"><Label className="text-xs font-medium">Entity Type</Label><Select value={attEdit.entityType} onValueChange={v => setAttEdit(s => ({ ...s, entityType: v }))}><SelectTrigger className="h-8 text-xs"><SelectValue /></SelectTrigger><SelectContent>{ATTACHMENT_ENTITY_TYPES.map(et => <SelectItem key={et.key} value={et.key}>{et.label}</SelectItem>)}</SelectContent></Select></div>
+                <div className="space-y-1"><Label className="text-xs font-medium">Entity Type</Label><PaginatedCombobox items={ATTACHMENT_ENTITY_TYPES.map(et => ({ value: et.key, label: et.label }))} value={attEdit.entityType} onChange={v => setAttEdit(s => ({ ...s, entityType: v }))} modalTitle="Entity Type" /></div>
                 <div className="space-y-1"><Label className="text-xs font-medium">Entity ID {attEdit.entityType === 'standalone' && '(n/a)'}</Label><Input value={attEdit.entityId} onChange={e => setAttEdit(s => ({ ...s, entityId: e.target.value }))} disabled={attEdit.entityType === 'standalone'} className="h-8 text-sm" /></div>
               </div>
               <div className="bg-muted/30 rounded-lg p-2.5 space-y-1.5">

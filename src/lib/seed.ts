@@ -54,8 +54,11 @@ export async function seedDemoData(): Promise<void> {
   })
 
   // ─── Ethiopian tax configs (the 10 tax types per enterprise) ──
+  // NOTE: uses a *system* context (userId=null) — no User rows exist yet at
+  // this point, so an audit row with userId would violate the AuditLog→User
+  // foreign key on MySQL (the column is nullable for system actions).
   for (const ent of [acme, beta, gamma]) {
-    await db.taxes.ensureDefaults(SUPER_CTX, ent.id)
+    await db.taxes.ensureDefaults({ ...SUPER_CTX, userId: null as unknown as number }, ent.id)
   }
 
   // ─── Branches ──────────────────────────────────────────

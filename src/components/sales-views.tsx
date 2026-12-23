@@ -29,7 +29,6 @@ import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -38,7 +37,7 @@ import {
   ShoppingBag, Plus, Trash2, Search, Loader2, Printer, ChevronDown, Banknote, CreditCard,
   Landmark, Smartphone, Coins, Undo2, Ban, Receipt, Percent, TrendingUp, TrendingDown,
   Users as UsersIcon, Contact, AlertTriangle, CheckCircle2, Wallet, BarChart3, Package, PackageX,
-  ChevronRight, FileText, Pencil,
+  ChevronRight, FileText, Pencil, LayoutGrid, List,
 } from 'lucide-react'
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid,
@@ -79,13 +78,13 @@ const saleStatusBadge = (status: string) => {
 }
 
 const PER_PAGE = 10
-/** Items per page inside an expanded history card (mirrors the stock-out list). */
-const SALE_ITEMS_PER_PAGE = 5
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100
 
 // ─── Types (mirror the API responses) ────────────────────────
 
 interface WH { id: number; enterpriseId: number; branchId: number; name: string; code: string }
+interface Ent { id: number; name: string; code: string }
+interface Cat { id: number; name: string; enterpriseId: number }
 interface Prod { id: number; enterpriseId: number; name: string; sku: string; categoryId: number | null; price: number; cost: number; unit: string; isActive: boolean }
 interface StockRow { productId: number; warehouseId: number; quantity: number }
 interface Usr { id: number; username: string; fullName: string; role: string }
@@ -188,6 +187,10 @@ function useSalesData() {
   const [customers, setCustomers] = useState<Cust[]>([])
   const [sales, setSales] = useState<Sale[]>([])
   const [taxes, setTaxes] = useState<TaxCfg[]>([])
+  // Reference data for the full-modal picker filters (warehouse → enterprise
+  // chips, product → category chips).
+  const [enterprises, setEnterprises] = useState<Ent[]>([])
+  const [categories, setCategories] = useState<Cat[]>([])
   const [loading, setLoading] = useState(true)
   const taxEidRef = useRef<number | null>(null)
 
@@ -220,14 +223,17 @@ function useSalesData() {
       const [s] = await Promise.all([fArr('/sales')])
       setSales(Array.isArray(s) ? s : [])
     }
-    const [w, p, st, u, c] = await Promise.all([
+    const [w, p, st, u, c, e, cat] = await Promise.all([
       get('/warehouses'), get('/products'), get('/stock'), get('/users'), get('/customers'),
+      get('/enterprises'), get('/categories'),
     ])
     setWarehouses(Array.isArray(w) ? w : [])
     setProducts(Array.isArray(p) ? p : [])
     setStock(Array.isArray(st) ? st : [])
     setUsers(Array.isArray(u) ? u : [])
     setCustomers(Array.isArray(c) ? c : [])
+    setEnterprises(Array.isArray(e) ? e : [])
+    setCategories(Array.isArray(cat) ? cat : [])
     loadTaxes()
     setLoading(false)
   }, [loadTaxes])
@@ -235,7 +241,7 @@ function useSalesData() {
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => { load() }, [auth.isLoggedIn, auth.userId])
 
-  return { auth, warehouses, products, stock, users, customers, sales, taxes, loading, load, loadTaxes, stockOf, setSales }
+  return { auth, warehouses, products, stock, users, customers, sales, taxes, enterprises, categories, loading, load, loadTaxes, stockOf, setSales }
 }
 
 // ─── Sale detail modal (receipt + items + payments + returns + actions) ─────
@@ -361,376 +367,218 @@ function SaleDetailModal({
   )
 }
 
-// ─── POS (New Sale) ──────────────────────────────────────────
+// ─── Sales — unified Stock-Out-style expandable workflow ─────
+//
+// 100% mirror of the Stock-Out recorder page:
+//   • "+ New Sale" opens a recorder modal (warehouse / customer / walk-in /
+//     notes) and pins a DRAFT recorder card at the top of the list.
+//   • Expanding a draft shows the same Add-Items section (Pick / Table
+//     modes), pending items with remove buttons, and Checkout N / Clear.
+//   • Checkout opens the payments + ታክስ (tax) modal; completing POSTs the
+//     sale atomically — FIFO costs, stock deduction, taxes, payments and
+//     credit balance are handled by the API in one transaction.
+//   • Completed sales expand in place exactly like stock-out recorders:
+//     items table (paginated), totals + tax breakdown, payments, returns
+//     and the full action set (receipt, print, add payment, return, void).
 
-function PosView({ d }: { d: ReturnType<typeof useSalesData> }) {
-  const { auth, warehouses, products, customers, load, stockOf, taxes, loadTaxes } = d
+interface DraftItem { tempId: number; productId: number; quantity: number; unit: string; unitPrice: number; discount: number }
+interface Draft { draftId: string; seq: number; warehouseId: number; customerId: number | null; walkInName: string; notes: string; items: DraftItem[]; createdAt: number }
+
+/** Items per page inside an expanded sale card (mirrors the stock-out list). */
+const SALE_ITEMS_PER_PAGE = 5
+/** Products per page in the draft "Table" add-items mode (mirrors stock-out). */
+const SALE_PRODUCTS_PER_PAGE = 10
+/** Return-reason options for the modal picker. */
+const RETURN_REASONS = ['customer_return', 'damaged', 'wrong_item', 'warranty', 'price_adjustment'].map(r => ({ value: r, label: r.replace(/_/g, ' ') }))
+
+function SalesView({ d }: { d: ReturnType<typeof useSalesData> }) {
+  const { auth, warehouses, products, customers, users, sales, load, stockOf, taxes, loadTaxes, enterprises, categories } = d
   const canCreate = hasPermission(auth.role as any, 'sales:create' as Permission)
-  const isSuper = auth.role === 'super_admin'
-
-  const [whId, setWhId] = useState<string>('')
-  const [search, setSearch] = useState('')
-  const [catId, setCatId] = useState<string>('')
-  const [prodPage, setProdPage] = useState(1)
-  const [cart, setCart] = useState<Array<{ productId: number; name: string; unit: string; quantity: number; unitPrice: number; discount: number }>>([])
-  const [customerId, setCustomerId] = useState<string>('')
-  const [walkInName, setWalkInName] = useState('')
-  const [saleDiscount, setSaleDiscount] = useState('0')
-  /** Per-sale tax engine (ታክስ): taxKey → { on, rate-as-string } — re-synced
-   *  from the applicable TaxConfigs whenever the tax list / warehouse changes. */
-  const [taxSel, setTaxSel] = useState<Record<string, { on: boolean; rate: string }>>({})
-  const [notes, setNotes] = useState('')
-  const [payments, setPayments] = useState<Array<{ method: string; amount: string; reference: string }>>([])
-  const [submitting, setSubmitting] = useState(false)
-  const [completed, setCompleted] = useState<Sale | null>(null)
-
-  // Default warehouse: the user's own warehouse, else the first one — derived, no effect.
-  const effWhId = whId || (warehouses.length
-    ? String((auth.warehouseId && warehouses.find(w => w.id === auth.warehouseId) || warehouses[0]).id)
-    : '')
-  const wid = parseInt(effWhId, 10) || 0
-  const wh = warehouses.find(w => w.id === wid)
-
-  // Taxes applicable at POS for the selected warehouse: enabled + flagged for
-  // POS; for super_admin the warehouse choice determines the enterprise.
-  const whEnterpriseId = wh?.enterpriseId
-  const applicable = useMemo(() => {
-    const list = taxes.filter(t => t.isEnabled && t.appliesToSale)
-    if (isSuper && whEnterpriseId) return list.filter(t => t.enterpriseId === whEnterpriseId)
-    return list
-  }, [taxes, isSuper, whEnterpriseId])
-
-  // super_admin: when the selected warehouse belongs to another enterprise,
-  // reload that enterprise's tax config (once per warehouse change).
-  const lastTaxEidRef = useRef<number | null>(null)
-  useEffect(() => {
-    if (!isSuper || !wh) return
-    const loadedEid = taxes.length ? taxes[0].enterpriseId : undefined
-    if (loadedEid !== undefined && loadedEid !== wh.enterpriseId && lastTaxEidRef.current !== wh.enterpriseId) {
-      lastTaxEidRef.current = wh.enterpriseId
-      loadTaxes(wh.enterpriseId)
-    }
-  }, [isSuper, wh, taxes, loadTaxes])
-
-  // (Re)initialize the per-sale toggles + rate overrides whenever the
-  // applicable tax set changes (list load, warehouse / enterprise switch).
-  const appKey = applicable.map(t => `${t.taxKey}:${t.rate}`).join('|')
-  useEffect(() => {
-    const init: Record<string, { on: boolean; rate: string }> = {}
-    for (const t of applicable) init[t.taxKey] = { on: true, rate: String(t.rate) }
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setTaxSel(init)
-  }, [appKey])
-
-  const inThisWh = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    return products.filter(p => {
-      if (!p.isActive) return false
-      if (catId && String(p.categoryId || '') !== catId) return false
-      if (q && !p.name.toLowerCase().includes(q) && !p.sku.toLowerCase().includes(q)) return false
-      return true
-    })
-  }, [products, search, catId])
-  const prodTotalPages = Math.max(1, Math.ceil(inThisWh.length / 12))
-  const safeProdPage = Math.min(prodPage, prodTotalPages)
-  const pagedProducts = inThisWh.slice((safeProdPage - 1) * 12, safeProdPage * 12)
-
-  const cartAvail = (productId: number) => stockOf(productId, wid)
-  const cartInCart = (productId: number) => cart.find(c => c.productId === productId)?.quantity ?? 0
-
-  const addToCart = (p: Prod) => {
-    const avail = cartAvail(p.id)
-    const already = cartInCart(p.id)
-    if (avail <= already) { toast({ title: `Only ${avail} in stock at this warehouse`, variant: 'destructive' }); return }
-    setCart(c => {
-      const ex = c.find(x => x.productId === p.id)
-      if (ex) return c.map(x => x.productId === p.id ? { ...x, quantity: x.quantity + 1 } : x)
-      return [...c, { productId: p.id, name: p.name, unit: p.unit, quantity: 1, unitPrice: round2(p.price), discount: 0 }]
-    })
-  }
-  const setQty = (productId: number, qty: number) => {
-    const avail = cartAvail(productId)
-    const q = Math.max(1, Math.min(Math.floor(qty) || 1, avail))
-    setCart(c => c.map(x => x.productId === productId ? { ...x, quantity: q } : x))
-  }
-  const setPrice = (productId: number, price: number) => setCart(c => c.map(x => x.productId === productId ? { ...x, unitPrice: Math.max(0, round2(price)) } : x))
-  const setLineDiscount = (productId: number, disc: number) => setCart(c => c.map(x => {
-    if (x.productId !== productId) return x
-    const max = round2(x.unitPrice * x.quantity)
-    return { ...x, discount: Math.max(0, Math.min(round2(disc), max)) }
-  }))
-  const removeFromCart = (productId: number) => setCart(c => c.filter(x => x.productId !== productId))
-  const clearCart = () => {
-    setCart([]); setPayments([]); setSaleDiscount('0'); setNotes(''); setCustomerId(''); setWalkInName('')
-    const init: Record<string, { on: boolean; rate: string }> = {}
-    for (const t of applicable) init[t.taxKey] = { on: true, rate: String(t.rate) }
-    setTaxSel(init)
-  }
-
-  const subtotal = round2(cart.reduce((s, c) => s + c.unitPrice * c.quantity - c.discount, 0))
-  const disc = Math.max(0, Math.min(round2(Number(saleDiscount) || 0), subtotal))
-  const taxBase = Math.max(0, round2(subtotal - disc))
-  const appliedRows = applicable
-    .map(cfg => {
-      const sel = taxSel[cfg.taxKey]
-      const rate = Math.max(0, Math.min(100, Number(sel?.rate) || 0))
-      const on = !!sel?.on && rate > 0
-      return { cfg, on, rate, amount: on ? round2(taxBase * rate / 100) : 0 }
-    })
-    .filter(r => r.on)
-  const tax = round2(appliedRows.reduce((s, r) => s + r.amount, 0))
-  const total = round2(taxBase + tax)
-  const paid = round2(payments.reduce((s, p) => s + (Number(p.amount) || 0), 0))
-  const change = round2(Math.max(0, paid - total))
-  const balance = round2(Math.max(0, total - paid))
-  const cust = customers.find(c => String(c.id) === customerId)
-
-  const addPaymentRow = (method: string) => setPayments(p => [...p, { method, amount: '', reference: '' }])
-
-  const completeSale = async () => {
-    if (!wid) { toast({ title: 'Select a warehouse first', variant: 'destructive' }); return }
-    if (!cart.length) { toast({ title: 'Cart is empty', variant: 'destructive' }); return }
-    const body = {
-      warehouseId: wid,
-      items: cart.map(c => ({ productId: c.productId, quantity: c.quantity, unitPrice: c.unitPrice, discount: c.discount })),
-      customerId: customerId ? parseInt(customerId, 10) : null,
-      customerName: cust ? undefined : (walkInName || undefined),
-      discountAmount: disc,
-      taxes: appliedRows.map(r => ({ taxKey: r.cfg.taxKey, rate: r.rate })),
-      payments: payments
-        .map(p => ({ method: p.method, amount: round2(Number(p.amount) || 0), reference: p.reference || null }))
-        .filter(p => p.amount > 0),
-      notes,
-    }
-    setSubmitting(true)
-    try {
-      const sale = await apiFetch<Sale>('/sales', { method: 'POST', body: JSON.stringify(body) })
-      setCompleted(sale)
-      clearCart()
-      load({ salesOnly: true })
-      toast({ title: `Sale ${sale.saleCode} completed`, description: `Total ${money(sale.total)} · balance ${money(sale.balanceDue)}` })
-    } catch (e: any) { toast({ title: e.message, variant: 'destructive' }) }
-    setSubmitting(false)
-  }
-
-  return (
-    <div className="grid xl:grid-cols-3 gap-4">
-      {/* ── Left: product picker ── */}
-      <div className="xl:col-span-2 space-y-3">
-        <div className="flex flex-wrap items-end gap-2">
-          <div className="w-48"><Label className="text-[10px] text-muted-foreground">Warehouse</Label>
-            <PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))} value={effWhId} onChange={v => { setWhId(v); setCart([]) }} placeholder="Select warehouse" contentClassName="w-56" />
-          </div>
-          <div className="flex-1 min-w-[180px]"><Label className="text-[10px] text-muted-foreground">Search products</Label>
-            <div className="relative"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={search} onChange={e => { setSearch(e.target.value); setProdPage(1) }} placeholder="Name or SKU…" className="pl-7 h-8 text-xs" /></div>
-          </div>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-          {pagedProducts.map(p => {
-            const avail = cartAvail(p.id)
-            const inCart = cartInCart(p.id)
-            const out = avail <= inCart
-            return (
-              <button key={p.id} onClick={() => addToCart(p)} disabled={out}
-                className={`text-left p-2.5 rounded-lg border transition-all ${out ? 'opacity-50 cursor-not-allowed bg-muted/40' : 'hover:border-emerald-400 hover:shadow-sm bg-card'}`}>
-                <div className="text-[11px] font-semibold leading-tight line-clamp-2 h-8">{p.name}</div>
-                <div className="text-[9px] text-muted-foreground font-mono mt-0.5">{p.sku}</div>
-                <div className="flex items-center justify-between mt-1.5">
-                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">{money(p.price)}</span>
-                  <span className={`text-[9px] px-1.5 py-0.5 rounded-full ${avail <= 0 ? 'bg-red-100 text-red-600' : 'bg-muted text-muted-foreground'}`}>{avail - inCart > 0 ? `${avail - inCart} left` : 'none'}</span>
-                </div>
-                {inCart > 0 && <Badge className="mt-1 bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">{inCart} in cart</Badge>}
-              </button>
-            )
-          })}
-          {!pagedProducts.length && <div className="col-span-full text-center text-xs text-muted-foreground py-8">No products match.</div>}
-        </div>
-        <Pager page={safeProdPage} totalPages={prodTotalPages} onPageChange={setProdPage} total={inThisWh.length} />
-      </div>
-
-      {/* ── Right: cart + checkout ── */}
-      <Card className="h-fit xl:sticky xl:top-2">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm flex items-center gap-2"><ShoppingBag className="w-4 h-4 text-emerald-600" />Cart ({cart.length})</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="space-y-2 max-h-64 overflow-y-auto ims-scroll pr-1">
-            {cart.map(c => (
-              <div key={c.productId} className="border rounded-md p-2 space-y-1.5">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-semibold truncate">{c.name}</span>
-                  <button onClick={() => removeFromCart(c.productId)} className="text-red-500 hover:text-red-600 shrink-0"><Trash2 className="w-3.5 h-3.5" /></button>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  <div><Label className="text-[9px] text-muted-foreground">Qty (max {cartAvail(c.productId)})</Label>
-                    <Input type="number" value={c.quantity} min={1} max={cartAvail(c.productId)} onChange={e => setQty(c.productId, parseInt(e.target.value, 10))} className="h-7 text-xs px-1.5" /></div>
-                  <div><Label className="text-[9px] text-muted-foreground">Price</Label>
-                    <Input type="number" step="0.01" value={c.unitPrice} onChange={e => setPrice(c.productId, Number(e.target.value))} className="h-7 text-xs px-1.5" /></div>
-                  <div><Label className="text-[9px] text-muted-foreground">Line disc</Label>
-                    <Input type="number" step="0.01" value={c.discount} onChange={e => setLineDiscount(c.productId, Number(e.target.value))} className="h-7 text-xs px-1.5" /></div>
-                </div>
-                <div className="text-right text-[11px] font-semibold">{money(c.unitPrice * c.quantity - c.discount)}</div>
-              </div>
-            ))}
-            {!cart.length && <div className="text-center text-xs text-muted-foreground py-6 border border-dashed rounded-md">Click products to add them.</div>}
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            <div><Label className="text-[10px] text-muted-foreground">Customer</Label>
-              <PaginatedCombobox items={customers.filter(c => c.isActive).map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone }))} value={customerId} onChange={setCustomerId} allLabel="Walk-in" placeholder="Walk-in" contentClassName="w-52" /></div>
-            <div><Label className="text-[10px] text-muted-foreground">Walk-in name (optional)</Label>
-              <Input value={walkInName} onChange={e => setWalkInName(e.target.value)} placeholder="e.g. Jane" className="h-8 text-xs" disabled={!!customerId} /></div>
-          </div>
-          <div>
-            <Label className="text-[10px] text-muted-foreground flex items-center gap-1"><Percent className="w-3 h-3" />Sale discount</Label>
-            <Input type="number" step="0.01" value={saleDiscount} onChange={e => setSaleDiscount(e.target.value)} className="h-8 text-xs" />
-          </div>
-
-          {/* Per-sale taxes (ታክስ) — the enabled & POS-applicable Ethiopian taxes */}
-          <div className="border rounded-md p-2 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-[10px] text-muted-foreground">Taxes (ታክስ)</Label>
-              {applicable.length > 0 && <span className="text-[9px] text-muted-foreground">{appliedRows.length} of {applicable.length} applied</span>}
-            </div>
-            {applicable.map(t => {
-              const sel = taxSel[t.taxKey] || { on: false, rate: String(t.rate) }
-              const r = Math.max(0, Math.min(100, Number(sel.rate) || 0))
-              const amt = sel.on && r > 0 ? round2(taxBase * r / 100) : 0
-              return (
-                <div key={t.id} className="flex items-center gap-1.5">
-                  <Switch checked={sel.on} title={`${t.nameEn} — ${t.nameAm}`}
-                    onCheckedChange={v => setTaxSel(s => ({ ...s, [t.taxKey]: { ...(s[t.taxKey] || { rate: String(t.rate) }), on: v } }))} />
-                  <div className="flex-1 min-w-0" title={`${t.nameEn} — ${t.nameAm}`}>
-                    <div className="text-[11px] font-semibold leading-tight truncate">{t.nameEn}</div>
-                    <div className="text-[9px] text-muted-foreground truncate">{t.nameAm}</div>
-                  </div>
-                  <Input type="number" step="0.01" min="0" max="100" value={sel.rate} disabled={!sel.on} title="Rate % for this sale"
-                    onChange={e => setTaxSel(s => ({ ...s, [t.taxKey]: { ...(s[t.taxKey] || { on: true }), rate: e.target.value } }))}
-                    className="h-7 w-14 text-xs px-1" />
-                  <span className="text-right text-[11px] font-medium w-14 shrink-0" title="Tax amount">{money(amt)}</span>
-                </div>
-              )
-            })}
-            {!applicable.length && <div className="text-[10px] text-muted-foreground">No taxes enabled for POS — manage them in Tax Center.</div>}
-          </div>
-
-          {/* Payments */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between">
-              <Label className="text-[10px] text-muted-foreground">Payments</Label>
-              <div className="flex gap-1">
-                {PAYMENT_METHODS.slice(0, 4).map(m => (
-                  <button key={m.value} onClick={() => addPaymentRow(m.value)} title={`Add ${m.label}`}
-                    className="px-1.5 py-1 rounded-md border text-[10px] hover:border-emerald-400 hover:text-emerald-600 flex items-center gap-1"><m.icon className="w-3 h-3" /></button>
-                ))}
-              </div>
-            </div>
-            {payments.map((p, i) => (
-              <div key={i} className="flex items-center gap-1.5">
-                <Select value={p.method} onValueChange={v => setPayments(ps => ps.map((x, j) => j === i ? { ...x, method: v } : x))}>
-                  <SelectTrigger className="h-7 text-[11px] flex-1"><SelectValue /></SelectTrigger>
-                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
-                </Select>
-                <Input type="number" step="0.01" placeholder="0.00" value={p.amount}
-                  onChange={e => setPayments(ps => ps.map((x, j) => j === i ? { ...x, amount: e.target.value } : x))} className="h-7 text-xs w-20" />
-                <button onClick={() => setPayments(ps => ps.filter((_, j) => j !== i))} className="text-red-500 hover:text-red-600"><Trash2 className="w-3 h-3" /></button>
-              </div>
-            ))}
-            {total > 0 && !payments.length && (
-              <Button size="sm" variant="outline" className="w-full h-7 text-[11px]" onClick={() => addPaymentRow('cash')}>+ Add payment row</Button>
-            )}
-            <div className="flex flex-wrap gap-1">
-              <button onClick={() => setPayments([{ method: 'cash', amount: String(total), reference: '' }])} disabled={total <= 0}
-                className="px-2 py-1 rounded-md bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full cash</button>
-              <button onClick={() => setPayments([{ method: 'card', amount: String(total), reference: '' }])} disabled={total <= 0}
-                className="px-2 py-1 rounded-md bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full card</button>
-              {cust && balance > 0.005 && payments.length > 0 && (
-                <span className="px-2 py-1 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400 text-[10px] font-medium">Credit {money(balance)} → {cust.name}</span>
-              )}
-            </div>
-          </div>
-
-          <Textarea value={notes} onChange={e => setNotes(e.target.value)} placeholder="Notes (optional)" className="text-xs min-h-8" rows={2} />
-
-          {/* Totals */}
-          <div className="border rounded-md p-2.5 space-y-1 text-xs bg-muted/30">
-            <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(subtotal)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(disc)}</span></div>
-            {appliedRows.map(r => (
-              <div key={`tot-${r.cfg.taxKey}`} className="flex justify-between" title={r.cfg.nameAm}>
-                <span className="text-muted-foreground truncate">{r.cfg.nameEn} ({r.rate}%)</span><span>{money(r.amount)}</span>
-              </div>
-            ))}
-            <div className="flex justify-between text-sm font-bold border-t pt-1"><span>Total</span><span className="text-emerald-700 dark:text-emerald-400">{money(total)}</span></div>
-            <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span>{money(paid)}</span></div>
-            {change > 0 && <div className="flex justify-between text-emerald-600 font-semibold"><span>Change due</span><span>{money(change)}</span></div>}
-            {balance > 0.005 && <div className="flex justify-between text-amber-600 font-semibold"><span>Balance (credit)</span><span>{money(balance)}</span></div>}
-            {balance > 0.005 && !cust && <div className="text-[10px] text-red-500 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />Select a customer for credit sales</div>}
-          </div>
-
-          <div className="flex gap-2">
-            <Button onClick={completeSale} disabled={!canCreate || submitting || !cart.length || (balance > 0.005 && !cust) || change > 0}
-              className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white h-9">
-              {submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <CheckCircle2 className="w-4 h-4 mr-2" />}
-              Complete Sale
-            </Button>
-            <Button variant="outline" onClick={clearCart} disabled={!cart.length && !payments.length} className="h-9">Clear</Button>
-          </div>
-          {change > 0 && <div className="text-[10px] text-muted-foreground text-center">Change is given in cash — reduce the cash payment to {money(total - (payments.filter(p => p.method !== 'cash').reduce((s, p) => s + (Number(p.amount) || 0), 0)) > 0 ? money(total) : money(total))} or less.</div>}
-          {!canCreate && <div className="text-[10px] text-red-500 text-center">You do not have the sales:create permission.</div>}
-        </CardContent>
-      </Card>
-
-      {/* Receipt modal after completing a sale */}
-      <SaleDetailModal sale={completed} open={!!completed} onOpenChange={o => { if (!o) setCompleted(null) }} onPayment={() => {}} onReturn={() => {}} onVoid={() => {}} canEdit={false} canDelete={false} refresh={() => { if (completed) apiFetch<Sale>(`/sales/${completed.id}`).then(setCompleted).catch(() => {}) }} />
-    </div>
-  )
-}
-
-// ─── Sales history ───────────────────────────────────────────
-
-function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
-  const { auth, warehouses, users, customers, sales, load } = d
   const canEdit = hasPermission(auth.role as any, 'sales:edit' as Permission)
   const canDelete = hasPermission(auth.role as any, 'sales:delete' as Permission)
+  const isSuper = auth.role === 'super_admin'
 
-  const [search, setSearch] = useState('')
-  const [status, setStatus] = useState('')
-  const [whF, setWhF] = useState('')
-  const [cashierF, setCashierF] = useState('')
-  const [custF, setCustF] = useState('')
-  const [from, setFrom] = useState('')
-  const [to, setTo] = useState('')
+  // ── Draft recorders (client-side; mirror the stock-out pending model) ──
+  const [drafts, setDrafts] = useState<Draft[]>([])
+  const [draftSeq, setDraftSeq] = useState(1)
+
+  // ── Expand state — one card open at a time (stock-out behaviour) ──
+  const [expanded, setExpanded] = useState<string | number | null>(null)
+  const [expandingId, setExpandingId] = useState<string | number | null>(null)
+  const [itemsPage, setItemsPage] = useState<Record<string, number>>({})
+
+  // ── Add-items modes (shared across drafts, exactly like stock-out) ──
+  const [mode, setMode] = useState<'pic' | 'table'>('pic')
+  const [pickSearch, setPickSearch] = useState('')
+  const [pickSel, setPickSel] = useState<{ productId: number; qty: number; price: string; disc: string } | null>(null)
+  const [rowInputs, setRowInputs] = useState<Record<number, { qty: number; price: string; disc: string }>>({})
+  const [prodPage, setProdPage] = useState(1)
+
+  // ── New / edit draft recorder modal ──
+  const [draftDlg, setDraftDlg] = useState<{ open: boolean; editing: string | null; warehouseId: string; customerId: string; walkInName: string; notes: string }>({ open: false, editing: null, warehouseId: '', customerId: '', walkInName: '', notes: '' })
+
+  // ── Checkout modal (payments + ታክስ) ──
+  const [checkout, setCheckout] = useState<{ draftId: string | null; saleDiscount: string; taxSel: Record<string, { on: boolean; rate: string }>; payments: Array<{ method: string; amount: string; reference: string }>; submitting: boolean } | null>(null)
+
+  // ── Filters (mirror the stock-out filter panel) ──
+  const [fSearch, setFSearch] = useState('')
+  const [fFrom, setFFrom] = useState('')
+  const [fTo, setFTo] = useState('')
+  const [fWh, setFWh] = useState('')
+  const [fStatus, setFStatus] = useState('')
+  const [fCashier, setFCashier] = useState('')
+  const [fCust, setFCust] = useState('')
+  const [fMethod, setFMethod] = useState('')
+  const [fMin, setFMin] = useState('')
+  const [fHasReturns, setFHasReturns] = useState(false)
+  const [fCreditOnly, setFCreditOnly] = useState(false)
   const [page, setPage] = useState(1)
-  // Stock-Out-style expandable card list: one expanded sale at a time, a brief
-  // expanding spinner, and per-sale item pagination (5 items per page).
-  const [expanded, setExpanded] = useState<number | null>(null)
-  const [expandingId, setExpandingId] = useState<number | null>(null)
-  const [itemsPage, setItemsPage] = useState<Record<number, number>>({})
 
+  // ── Sale detail / payment / return modals ──
   const [detail, setDetail] = useState<Sale | null>(null)
   const [payDlg, setPayDlg] = useState<{ sale: Sale | null; method: string; amount: string; reference: string; submitting: boolean }>({ sale: null, method: 'cash', amount: '', reference: '', submitting: false })
   const [retDlg, setRetDlg] = useState<{ sale: Sale | null; lines: Record<number, { qty: string; restock: boolean }>; refundMethod: string; reason: string; submitting: boolean }>({ sale: null, lines: {}, refundMethod: 'cash', reason: 'customer_return', submitting: false })
 
+  const prodById = useMemo(() => new Map(products.map(p => [String(p.id), p])), [products])
+  const activeProducts = useMemo(() => products.filter(p => p.isActive).sort((a, b) => a.name.localeCompare(b.name)), [products])
+
+  // Taxes applicable at POS for a given warehouse: enabled + flagged for POS;
+  // for super_admin the warehouse's enterprise decides which set applies.
+  const applicableTaxes = useCallback((wh: WH | undefined): TaxCfg[] => {
+    const list = taxes.filter(t => t.isEnabled && t.appliesToSale)
+    if (isSuper && wh?.enterpriseId) return list.filter(t => t.enterpriseId === wh.enterpriseId)
+    return list
+  }, [taxes, isSuper])
+
+  // ── Draft item helpers ──
+  const inDraft = (dr: Draft, productId: number) => dr.items.filter(i => i.productId === productId).reduce((s, i) => s + i.quantity, 0)
+  const availForDraft = (dr: Draft, productId: number) => Math.max(0, stockOf(productId, dr.warehouseId) - inDraft(dr, productId))
+  const addDraftItem = (draftId: string, it: Omit<DraftItem, 'tempId'>) =>
+    setDrafts(ds => ds.map(dr => dr.draftId === draftId ? { ...dr, items: [...dr.items, { ...it, tempId: Date.now() + Math.floor(Math.random() * 10000) }] } : dr))
+  const updateDraftItem = (draftId: string, tempId: number, patch: Partial<DraftItem>) =>
+    setDrafts(ds => ds.map(dr => dr.draftId === draftId ? { ...dr, items: dr.items.map(i => i.tempId === tempId ? { ...i, ...patch } : i) } : dr))
+  const removeDraftItem = (draftId: string, tempId: number) =>
+    setDrafts(ds => ds.map(dr => dr.draftId === draftId ? { ...dr, items: dr.items.filter(i => i.tempId !== tempId) } : dr))
+  const clearDraftItems = (draftId: string) =>
+    setDrafts(ds => ds.map(dr => dr.draftId === draftId ? { ...dr, items: [] } : dr))
+  const removeDraft = (draftId: string) => {
+    setDrafts(ds => ds.filter(dr => dr.draftId !== draftId))
+    setCheckout(c => (c?.draftId === draftId ? null : c))
+    if (expanded === draftId) setExpanded(null)
+  }
+  const draftSubtotal = (dr: Draft) => round2(dr.items.reduce((s, i) => s + i.unitPrice * i.quantity - i.discount, 0))
+
+  // ── New / edit draft recorder ──
+  const openNewDraft = () => {
+    const defWh = (auth.warehouseId && warehouses.find(w => w.id === auth.warehouseId)) || warehouses[0]
+    setDraftDlg({ open: true, editing: null, warehouseId: defWh ? String(defWh.id) : '', customerId: '', walkInName: '', notes: '' })
+  }
+  const openEditDraft = (dr: Draft) =>
+    setDraftDlg({ open: true, editing: dr.draftId, warehouseId: String(dr.warehouseId), customerId: dr.customerId ? String(dr.customerId) : '', walkInName: dr.walkInName, notes: dr.notes })
+
+  const submitDraftDlg = () => {
+    const wid = parseInt(draftDlg.warehouseId, 10)
+    if (!wid) { toast({ title: 'Select a warehouse', variant: 'destructive' }); return }
+    const custId = draftDlg.customerId ? parseInt(draftDlg.customerId, 10) : null
+    if (draftDlg.editing) {
+      setDrafts(ds => ds.map(dr => dr.draftId === draftDlg.editing ? { ...dr, warehouseId: wid, customerId: custId, walkInName: draftDlg.walkInName, notes: draftDlg.notes } : dr))
+      toast({ title: 'Draft sale updated' })
+    } else {
+      const seq = draftSeq
+      const dr: Draft = { draftId: `draft-${seq}`, seq, warehouseId: wid, customerId: custId, walkInName: draftDlg.walkInName, notes: draftDlg.notes, items: [], createdAt: Date.now() }
+      setDrafts(ds => [dr, ...ds])
+      setDraftSeq(s => s + 1)
+      setExpanded(dr.draftId)
+      toast({ title: `Draft sale #D${seq} started`, description: 'Add items, then press Checkout.' })
+    }
+    setDraftDlg(s => ({ ...s, open: false }))
+  }
+
+  // ── Checkout (payments + taxes) ──
+  const coDraft = checkout ? drafts.find(x => x.draftId === checkout.draftId) ?? null : null
+  const coWh = coDraft ? warehouses.find(w => w.id === coDraft.warehouseId) : undefined
+  const coTaxes = applicableTaxes(coWh)
+  const coSubtotal = coDraft ? draftSubtotal(coDraft) : 0
+  const coDisc = checkout ? Math.max(0, Math.min(round2(Number(checkout.saleDiscount) || 0), coSubtotal)) : 0
+  const coBase = Math.max(0, round2(coSubtotal - coDisc))
+  const coRows = coTaxes.map(cfg => {
+    const sel = checkout?.taxSel[cfg.taxKey]
+    const rate = Math.max(0, Math.min(100, Number(sel?.rate) || 0))
+    const on = !!sel?.on && rate > 0
+    return { cfg, on, rate, amount: on ? round2(coBase * rate / 100) : 0 }
+  }).filter(r => r.on)
+  const coTax = round2(coRows.reduce((s, r) => s + r.amount, 0))
+  const coTotal = round2(coBase + coTax)
+  const coPaid = round2((checkout?.payments || []).reduce((s, p) => s + (Number(p.amount) || 0), 0))
+  const coChange = round2(Math.max(0, coPaid - coTotal))
+  const coBalance = round2(Math.max(0, coTotal - coPaid))
+  const coCust = coDraft?.customerId ? customers.find(c => c.id === coDraft.customerId) : undefined
+
+  const openCheckout = async (dr: Draft) => {
+    if (!dr.items.length) { toast({ title: 'Add at least one item first', variant: 'destructive' }); return }
+    const wh = warehouses.find(w => w.id === dr.warehouseId)
+    if (isSuper && wh && taxes.length && taxes[0].enterpriseId !== wh.enterpriseId) {
+      await loadTaxes(wh.enterpriseId)
+    }
+    const list = applicableTaxes(wh)
+    const init: Record<string, { on: boolean; rate: string }> = {}
+    for (const t of list) init[t.taxKey] = { on: true, rate: String(t.rate) }
+    setCheckout({ draftId: dr.draftId, saleDiscount: '0', taxSel: init, payments: [], submitting: false })
+  }
+
+  const completeSale = async () => {
+    const dr = coDraft
+    if (!dr || !checkout) return
+    const body = {
+      warehouseId: dr.warehouseId,
+      items: dr.items.map(i => ({ productId: i.productId, quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount })),
+      customerId: dr.customerId,
+      customerName: dr.customerId ? undefined : (dr.walkInName || undefined),
+      discountAmount: coDisc,
+      taxes: coRows.map(r => ({ taxKey: r.cfg.taxKey, rate: r.rate })),
+      payments: (checkout.payments || [])
+        .map(p => ({ method: p.method, amount: round2(Number(p.amount) || 0), reference: p.reference || null }))
+        .filter(p => p.amount > 0),
+      notes: dr.notes,
+    }
+    setCheckout(c => c ? { ...c, submitting: true } : c)
+    try {
+      const sale = await apiFetch<Sale>('/sales', { method: 'POST', body: JSON.stringify(body) })
+      setDrafts(ds => ds.filter(x => x.draftId !== dr.draftId))
+      setCheckout(null)
+      await load({ salesOnly: true })
+      setDetail(sale)
+      toast({ title: `Sale ${sale.saleCode} completed`, description: `Total ${money(sale.total)} · balance ${money(sale.balanceDue)}` })
+    } catch (e: any) {
+      toast({ title: e.message, variant: 'destructive' })
+      setCheckout(c => c ? { ...c, submitting: false } : c)
+    }
+  }
+
+  // ── Saved-sale filters (mirror stock-out filter semantics) ──
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
+    const q = fSearch.trim().toLowerCase()
     return sales.filter(s => {
-      if (q && !s.saleCode.toLowerCase().includes(q) && !s.customerName.toLowerCase().includes(q)) return false
-      if (status && s.status !== status) return false
-      if (whF && String(s.warehouseId) !== whF) return false
-      if (cashierF && String(s.cashierId || '') !== cashierF) return false
-      if (custF && String(s.customerId || '') !== custF) return false
-      if (from && new Date(s.createdAt).getTime() < new Date(from + 'T00:00:00').getTime()) return false
-      if (to && new Date(s.createdAt).getTime() > new Date(to + 'T23:59:59').getTime()) return false
+      if (q && !s.saleCode.toLowerCase().includes(q) && !(s.customerName || '').toLowerCase().includes(q) && !(s.notes || '').toLowerCase().includes(q)) return false
+      if (fStatus && s.status !== fStatus) return false
+      if (fWh && String(s.warehouseId) !== fWh) return false
+      if (fCashier && String(s.cashierId || '') !== fCashier) return false
+      if (fCust && String(s.customerId || '') !== fCust) return false
+      if (fMethod && !(s.payments || []).some(p => p.method === fMethod)) return false
+      if (fMin && s.total < (Number(fMin) || 0)) return false
+      if (fHasReturns && !(s.returns || []).length) return false
+      if (fCreditOnly && !(s.balanceDue > 0.005)) return false
+      if (fFrom && new Date(s.createdAt).getTime() < new Date(fFrom + 'T00:00:00').getTime()) return false
+      if (fTo && new Date(s.createdAt).getTime() > new Date(fTo + 'T23:59:59').getTime()) return false
       return true
     })
-  }, [sales, search, status, whF, cashierF, custF, from, to])
+  }, [sales, fSearch, fStatus, fWh, fCashier, fCust, fMethod, fMin, fHasReturns, fCreditOnly, fFrom, fTo])
   const totalPages = Math.max(1, Math.ceil(filtered.length / PER_PAGE))
   const safePage = Math.min(page, totalPages)
   const paged = filtered.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE)
-  const activeFilters = [search, status, whF, cashierF, custF, from, to].filter(Boolean).length
+  const activeFilters = [fSearch, fStatus, fWh, fCashier, fCust, fMethod, fMin, fFrom, fTo].filter(Boolean).length + (fHasReturns ? 1 : 0) + (fCreditOnly ? 1 : 0)
 
-  const openDetail = (s: Sale) => setDetail(s)
+  // ── Saved-sale actions (payment / return / void) ──
   const openPay = (s: Sale) => setPayDlg({ sale: s, method: 'cash', amount: String(round2(s.balanceDue)), reference: '', submitting: false })
   const openReturn = (s: Sale) => setRetDlg({ sale: s, lines: {}, refundMethod: 'cash', reason: 'customer_return', submitting: false })
 
@@ -776,33 +624,326 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
 
   const refreshDetail = (id: number) => { apiFetch<Sale>(`/sales/${id}`).then(setDetail).catch(() => {}) }
 
+  // ── Shared picker filter definitions (full modal pickers) ──
+  const whFilters = useMemo(() => (enterprises.length > 1 ? [{
+    key: 'ent', label: 'Enterprise',
+    options: enterprises.map(e => ({ value: String(e.id), label: e.name })),
+    match: (it: { value: string }, ov: string) => warehouses.find(w => String(w.id) === it.value)?.enterpriseId === Number(ov),
+  }] : []), [enterprises, warehouses])
+  const methodItems = PAYMENT_METHODS.map(m => ({ value: m.value, label: m.label }))
+  const custPickerItems = customers.filter(c => c.isActive).map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone || undefined, badge: (c.debt ?? 0) > 0 ? `debt ${money(c.debt)}` : undefined }))
+
+  const prodPickerFilters = useCallback((whId: number) => {
+    // Scope the category chips to the warehouse's enterprise (super_admin sees
+    // every enterprise's categories otherwise — chips would repeat).
+    const entId = warehouses.find(w => w.id === whId)?.enterpriseId
+    const cats = entId ? categories.filter(c => c.enterpriseId === entId) : categories
+    return [
+      ...(cats.length ? [{
+        key: 'cat', label: 'Category',
+        options: cats.map(c => ({ value: String(c.id), label: c.name })),
+        match: (it: { value: string }, ov: string) => String(prodById.get(it.value)?.categoryId ?? '') === ov,
+      }] : []),
+      { key: 'instock', label: 'In stock only', match: (it: { value: string }) => stockOf(Number(it.value), whId) > 0 },
+    ]
+  }, [categories, prodById, stockOf, warehouses])
+
+  const draftPickerItems = useCallback((whId: number) =>
+    activeProducts.map(p => ({ value: String(p.id), label: p.name, sublabel: p.sku, badge: `(${stockOf(p.id, whId)})` })),
+    [activeProducts, stockOf])
+
+  const getRowIn = (p: Prod): { qty: number; price: string; disc: string } => rowInputs[p.id] || { qty: 1, price: String(p.price), disc: '0' }
+  const updateRowIn = (productId: number, patch: Partial<{ qty: number; price: string; disc: string }>) =>
+    setRowInputs(m => ({ ...m, [productId]: { ...(m[productId] || { qty: 1, price: String(prodById.get(String(productId))?.price ?? 0), disc: '0' }), ...patch } }))
+
+  const doPickAdd = (dr: Draft) => {
+    if (!pickSel?.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }
+    const prod = prodById.get(String(pickSel.productId))
+    if (!prod) return
+    const avail = availForDraft(dr, prod.id)
+    const qty = pickSel.qty || 1
+    if (qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }
+    if (qty > avail) { toast({ title: `Only ${avail} available at this warehouse`, variant: 'destructive' }); return }
+    addDraftItem(dr.draftId, {
+      productId: prod.id, quantity: qty, unit: prod.unit,
+      unitPrice: round2(Number(pickSel.price ?? prod.price) || prod.price),
+      discount: Math.max(0, round2(Number(pickSel.disc) || 0)),
+    })
+    setPickSel(null)
+    setPickSearch('')
+  }
+
+  const doRowAdd = (dr: Draft, p: Prod) => {
+    const inp = getRowIn(p)
+    const avail = availForDraft(dr, p.id)
+    if (avail <= 0) { toast({ title: 'Out of stock at this warehouse', variant: 'destructive' }); return }
+    if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }
+    if (inp.qty > avail) { toast({ title: `Only ${avail} available`, variant: 'destructive' }); return }
+    addDraftItem(dr.draftId, {
+      productId: p.id, quantity: inp.qty, unit: p.unit,
+      unitPrice: round2(Number(inp.price) || p.price),
+      discount: Math.max(0, round2(Number(inp.disc) || 0)),
+    })
+    updateRowIn(p.id, { qty: 1, price: String(p.price), disc: '0' })
+  }
+
+  const toggleExpand = (id: string | number) => {
+    if (expanded === id) { setExpanded(null); return }
+    setExpandingId(id)
+    setTimeout(() => { setExpanded(id); setExpandingId(null) }, 200)
+  }
+
+  // ═══ RENDER ═══
   return (
     <div className="space-y-3">
+      {/* ── Header row (stock-out style: stats + New Sale button) ── */}
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <span className="text-xs text-muted-foreground">
+          {drafts.length > 0 && <span className="font-semibold text-emerald-600">{drafts.length} draft{drafts.length !== 1 ? 's' : ''} in progress · </span>}
+          {filtered.length} completed sale{filtered.length !== 1 ? 's' : ''}
+        </span>
+        <Button size="sm" onClick={openNewDraft} disabled={!canCreate} className="bg-gradient-to-r from-emerald-500 to-emerald-600 text-white h-7 text-xs"><Plus className="w-3 h-3 mr-1" />New Sale</Button>
+      </div>
+      {!canCreate && <div className="text-[10px] text-muted-foreground">You do not have the sales:create permission — view only.</div>}
+
+      {/* ── Filters (mirrors the stock-out filter panel) ── */}
       <FilterPanel
         activeCount={activeFilters}
-        onClear={() => { setSearch(''); setStatus(''); setWhF(''); setCashierF(''); setCustF(''); setFrom(''); setTo(''); setPage(1) }}
+        onClear={() => { setFSearch(''); setFFrom(''); setFTo(''); setFWh(''); setFStatus(''); setFCashier(''); setFCust(''); setFMethod(''); setFMin(''); setFHasReturns(false); setFCreditOnly(false); setPage(1) }}
         resultLabel={`${filtered.length} sale(s)`}
       >
-        <FilterField label="Search" width="w-40"><div className="relative"><Search className="w-3 h-3 text-muted-foreground absolute left-1.5 top-1/2 -translate-y-1/2" /><Input value={search} onChange={e => { setSearch(e.target.value); setPage(1) }} placeholder="Sale code / customer" className="h-7 text-xs pl-6 w-40" /></div></FilterField>
-        <FilterField label="Status" width="w-28"><Select value={status} onValueChange={v => { setStatus(v === '_all' ? '' : v); setPage(1) }}><SelectTrigger className="h-7 text-xs w-28"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="_all" className="text-xs">All statuses</SelectItem><SelectItem value="completed" className="text-xs">Completed</SelectItem><SelectItem value="partial" className="text-xs">Partial</SelectItem><SelectItem value="unpaid" className="text-xs">Unpaid</SelectItem><SelectItem value="voided" className="text-xs">Voided</SelectItem></SelectContent></Select></FilterField>
-        <FilterField label="Warehouse" width="w-44"><PaginatedCombobox items={warehouses.map(w => ({ value: String(w.id), label: w.name }))} value={whF} onChange={v => { setWhF(v === '_all' ? '' : v); setPage(1) }} allLabel="All warehouses" compact /></FilterField>
-        <FilterField label="Cashier" width="w-44"><PaginatedCombobox items={users.map(u => ({ value: String(u.id), label: u.fullName, sublabel: u.username }))} value={cashierF} onChange={v => { setCashierF(v === '_all' ? '' : v); setPage(1) }} allLabel="All cashiers" compact /></FilterField>
-        <FilterField label="Customer" width="w-44"><PaginatedCombobox items={customers.map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone }))} value={custF} onChange={v => { setCustF(v === '_all' ? '' : v); setPage(1) }} allLabel="All customers" compact /></FilterField>
-        <FilterField label="From" width="w-36"><Input type="date" value={from} onChange={e => { setFrom(e.target.value); setPage(1) }} className="h-7 text-xs w-36" /></FilterField>
-        <FilterField label="To" width="w-36"><Input type="date" value={to} onChange={e => { setTo(e.target.value); setPage(1) }} className="h-7 text-xs w-36" /></FilterField>
+        <FilterField label="Search" width="w-44"><div className="relative"><Search className="w-3 h-3 text-muted-foreground absolute left-1.5 top-1/2 -translate-y-1/2" /><Input value={fSearch} onChange={e => { setFSearch(e.target.value); setPage(1) }} placeholder="Code, customer, notes" className="h-8 text-xs pl-6 w-44" /></div></FilterField>
+        <FilterField label="Date From" width="w-36"><Input type="date" value={fFrom} onChange={e => { setFFrom(e.target.value); setPage(1) }} className="h-8 text-xs w-36" /></FilterField>
+        <FilterField label="Date To" width="w-36"><Input type="date" value={fTo} onChange={e => { setFTo(e.target.value); setPage(1) }} className="h-8 text-xs w-36" /></FilterField>
+        <FilterField label="Warehouse" width="w-48"><PaginatedCombobox
+          items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+          value={fWh} onChange={v => { setFWh(v === '_all' ? '' : v); setPage(1) }}
+          allLabel="All Warehouses" placeholder="All" modalTitle="Filter by Warehouse"
+          filters={whFilters} /></FilterField>
+        <FilterField label="Status" width="w-36"><PaginatedCombobox
+          items={[{ value: 'completed', label: 'Completed' }, { value: 'partial', label: 'Partial' }, { value: 'unpaid', label: 'Unpaid' }, { value: 'voided', label: 'Voided' }]}
+          value={fStatus} onChange={v => { setFStatus(v === '_all' ? '' : v); setPage(1) }}
+          allLabel="All Statuses" placeholder="All" modalTitle="Filter by Status" /></FilterField>
+        <FilterField label="Cashier" width="w-48"><PaginatedCombobox
+          items={users.map(u => ({ value: String(u.id), label: u.fullName, sublabel: u.username }))}
+          value={fCashier} onChange={v => { setFCashier(v === '_all' ? '' : v); setPage(1) }}
+          allLabel="All Cashiers" placeholder="All" modalTitle="Filter by Cashier" /></FilterField>
+        <FilterField label="Customer" width="w-48"><PaginatedCombobox
+          items={customers.map(c => ({ value: String(c.id), label: c.name, sublabel: c.phone }))}
+          value={fCust} onChange={v => { setFCust(v === '_all' ? '' : v); setPage(1) }}
+          allLabel="All Customers" placeholder="All" modalTitle="Filter by Customer" /></FilterField>
+        <FilterField label="Payment Method" width="w-40"><PaginatedCombobox
+          items={methodItems}
+          value={fMethod} onChange={v => { setFMethod(v === '_all' ? '' : v); setPage(1) }}
+          allLabel="All Methods" placeholder="All" modalTitle="Filter by Payment Method" /></FilterField>
+        <FilterField label="Min Total" width="w-28"><Input type="number" min="0" step="0.01" value={fMin} onChange={e => { setFMin(e.target.value); setPage(1) }} placeholder="0.00" className="h-8 text-xs w-28" /></FilterField>
+        <FilterField label="Has Returns" width="w-32"><div className="flex items-center gap-1.5 h-8"><Switch checked={fHasReturns} onCheckedChange={v => { setFHasReturns(v); setPage(1) }} /><span className="text-xs text-muted-foreground">{fHasReturns ? 'Yes' : 'Any'}</span></div></FilterField>
+        <FilterField label="Credit Only" width="w-32"><div className="flex items-center gap-1.5 h-8"><Switch checked={fCreditOnly} onCheckedChange={v => { setFCreditOnly(v); setPage(1) }} /><span className="text-xs text-muted-foreground">{fCreditOnly ? 'Yes' : 'Any'}</span></div></FilterField>
       </FilterPanel>
 
-      {paged.length === 0 && <div className="text-center text-sm text-muted-foreground py-8">No sales match the filters.</div>}
+      {/* ── Draft recorder cards (pending sales, stock-out style) ── */}
+      {drafts.map(dr => {
+        const isExp = expanded === dr.draftId
+        const isExpanding = expandingId === dr.draftId
+        const wh = warehouses.find(w => w.id === dr.warehouseId)
+        const cust = dr.customerId ? customers.find(c => c.id === dr.customerId) : null
+        const subtotal = draftSubtotal(dr)
+        const key = dr.draftId
+        return (
+          <Card key={key} className="shadow-sm border-dashed border-emerald-400 dark:border-emerald-600 bg-emerald-50/30 dark:bg-emerald-500/5"><CardContent className="p-2.5">
+            <div className="flex items-center justify-between cursor-pointer" onClick={() => toggleExpand(key)}>
+              <div className="flex items-center gap-1.5">
+                {isExpanding ? <Loader2 className="w-3 h-3 animate-spin text-emerald-500" /> : <ChevronRight className={`w-3.5 h-3.5 text-emerald-500 transition-transform ${isExp ? 'rotate-90' : ''}`} />}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-xs font-semibold">Draft Sale #D{dr.seq}</span>
+                  <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px] h-4">Draft</Badge>
+                  {wh && <Badge className="bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-400 border-0 text-[9px] h-4 gap-0.5"><Package className="w-2.5 h-2.5" />{wh.name}</Badge>}
+                  {(cust || dr.walkInName) && <Badge className="bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-400 border-0 text-[9px] h-4 gap-0.5"><UsersIcon className="w-2.5 h-2.5" />{cust?.name || dr.walkInName}</Badge>}
+                  <span className="text-[10px] text-muted-foreground">{dr.items.length} item{dr.items.length !== 1 ? 's' : ''}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">{money(subtotal)}</span>
+                <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); openEditDraft(dr) }} className="h-5 w-5 p-0 text-muted-foreground" title="Edit draft (warehouse / customer / notes)"><Pencil className="w-2.5 h-2.5" /></Button>
+                <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); if (confirm(`Discard draft sale #D${dr.seq}${dr.items.length ? ` with ${dr.items.length} item(s)` : ''}?`)) removeDraft(dr.draftId) }} className="h-5 w-5 p-0 text-red-500" title="Discard draft"><Trash2 className="w-2.5 h-2.5" /></Button>
+              </div>
+            </div>
+
+            {isExp && (<div className="mt-2 space-y-2 border-t pt-2">
+              {/* draft meta line (mirrors stock-out person info) */}
+              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground">
+                <span className="flex items-center gap-0.5"><Package className="w-2.5 h-2.5" />{wh?.name || '—'}</span>
+                {cust && <span className="flex items-center gap-0.5"><UsersIcon className="w-2.5 h-2.5" />{cust.name}{cust.phone ? ` · ${cust.phone}` : ''}</span>}
+                {!cust && dr.walkInName && <span className="flex items-center gap-0.5"><UsersIcon className="w-2.5 h-2.5" />Walk-in: {dr.walkInName}</span>}
+                {!cust && !dr.walkInName && <span className="flex items-center gap-0.5"><UsersIcon className="w-2.5 h-2.5" />Walk-in customer</span>}
+                {dr.notes && <span className="flex items-center gap-0.5"><FileText className="w-2.5 h-2.5" />{dr.notes}</span>}
+              </div>
+
+              {/* ── Draft items table (mobile cards / desktop table) ── */}
+              {(() => { const all = dr.items; const tp = Math.max(1, Math.ceil(all.length / SALE_ITEMS_PER_PAGE)); const pg = Math.min(itemsPage[key] || 1, tp); const pagedItems = all.slice((pg - 1) * SALE_ITEMS_PER_PAGE, pg * SALE_ITEMS_PER_PAGE); const totalQty = all.reduce((s, i) => s + i.quantity, 0)
+                return (<div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Items ({all.length}) · Total Qty: {totalQty} · Subtotal: {money(subtotal)}</span>
+                    {all.length > 0 && <Button size="sm" variant="outline" onClick={() => printDraftReceipt(dr, warehouses, customers)} className="h-5 text-[10px] gap-0.5"><Printer className="w-2.5 h-2.5" />Print draft</Button>}
+                  </div>
+                  {all.length > 0 ? (<>
+                    {/* Mobile: stacked cards */}
+                    <div className="sm:hidden space-y-1.5">
+                      {pagedItems.map(it => { const p = prodById.get(String(it.productId))
+                        return (<div key={it.tempId} className="rounded-md border p-2 space-y-1 bg-amber-50/50 dark:bg-amber-500/5 border-dashed border-amber-300 dark:border-amber-600">
+                          <div className="flex items-center justify-between gap-2"><span className="text-[11px] font-medium truncate">{p?.name || `#${it.productId}`}</span><Badge variant="outline" className="text-[9px] h-4 border-amber-300 text-amber-700 dark:border-amber-600 dark:text-amber-400 shrink-0">Pend</Badge></div>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            <div><Label className="text-[9px] text-muted-foreground">Qty</Label><Input type="number" min={1} value={it.quantity} onChange={e => updateDraftItem(key, it.tempId, { quantity: Math.max(1, parseInt(e.target.value) || 1) })} className="h-6 text-[11px] px-1.5" /></div>
+                            <div><Label className="text-[9px] text-muted-foreground">Price</Label><Input type="number" step="0.01" value={it.unitPrice} onChange={e => updateDraftItem(key, it.tempId, { unitPrice: round2(Number(e.target.value) || 0) })} className="h-6 text-[11px] px-1.5" /></div>
+                            <div><Label className="text-[9px] text-muted-foreground">Disc</Label><Input type="number" step="0.01" value={it.discount} onChange={e => updateDraftItem(key, it.tempId, { discount: Math.max(0, round2(Number(e.target.value) || 0)) })} className="h-6 text-[11px] px-1.5" /></div>
+                          </div>
+                          <div className="flex items-center justify-between pt-0.5 border-t"><span className="text-[11px] font-semibold">{money(it.unitPrice * it.quantity - it.discount)}</span><Button size="sm" variant="ghost" onClick={() => removeDraftItem(key, it.tempId)} className="text-red-500 h-5 w-5 p-0"><Trash2 className="w-2.5 h-2.5" /></Button></div>
+                        </div>) })}
+                    </div>
+                    {/* Desktop: table */}
+                    <div className="hidden sm:block rounded-md border overflow-hidden"><Table><TableHeader><TableRow>
+                      <TableHead className="h-6 text-[10px]">Product</TableHead><TableHead className="h-6 text-[10px] text-right w-16">Qty</TableHead><TableHead className="h-6 text-[10px] text-right w-24">Price</TableHead><TableHead className="h-6 text-[10px] text-right w-24">Disc</TableHead><TableHead className="h-6 text-[10px] text-right w-24">Line</TableHead><TableHead className="h-6 w-10"></TableHead>
+                    </TableRow></TableHeader><TableBody>
+                      {pagedItems.map(it => { const p = prodById.get(String(it.productId))
+                        return (<TableRow key={it.tempId} className="bg-amber-50/50 dark:bg-amber-500/5 border-dashed">
+                          <TableCell className="py-1 text-[11px] font-medium">{p?.name || `#${it.productId}`}</TableCell>
+                          <TableCell className="py-1"><Input type="number" min={1} value={it.quantity} onChange={e => updateDraftItem(key, it.tempId, { quantity: Math.max(1, parseInt(e.target.value) || 1) })} className="h-5 text-[11px] w-16 text-right" /></TableCell>
+                          <TableCell className="py-1"><Input type="number" step="0.01" value={it.unitPrice} onChange={e => updateDraftItem(key, it.tempId, { unitPrice: round2(Number(e.target.value) || 0) })} className="h-5 text-[11px] w-24 text-right" /></TableCell>
+                          <TableCell className="py-1"><Input type="number" step="0.01" value={it.discount} onChange={e => updateDraftItem(key, it.tempId, { discount: Math.max(0, round2(Number(e.target.value) || 0)) })} className="h-5 text-[11px] w-24 text-right" /></TableCell>
+                          <TableCell className="py-1 text-[11px] text-right font-medium">{money(it.unitPrice * it.quantity - it.discount)}</TableCell>
+                          <TableCell className="py-1 text-right"><Button size="sm" variant="ghost" onClick={() => removeDraftItem(key, it.tempId)} className="text-red-500 h-4 w-4 p-0"><Trash2 className="w-2.5 h-2.5" /></Button></TableCell>
+                        </TableRow>) })}
+                    </TableBody></Table></div>
+                    <Pager page={pg} totalPages={tp} onPageChange={p_ => setItemsPage(m => ({ ...m, [key]: p_ }))} />
+                  </>) : <div className="text-[10px] text-muted-foreground text-center py-2">No items yet — add items below</div>}
+                </div>)})()}
+
+              {/* Checkout / Clear (mirrors stock-out Submit / Clear) */}
+              {dr.items.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <Button size="sm" onClick={() => openCheckout(dr)} className="bg-emerald-600 hover:bg-emerald-700 text-white h-6 text-[11px]"><Wallet className="w-2.5 h-2.5 mr-0.5" />Checkout {dr.items.length}</Button>
+                  <Button size="sm" variant="ghost" onClick={() => clearDraftItems(dr.draftId)} className="h-6 text-[11px] text-muted-foreground">Clear</Button>
+                </div>
+              )}
+
+              {/* ── Add Items section (mirrors stock-out, with price columns) ── */}
+              <div className="bg-muted/30 rounded-md p-2">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Add Items</span>
+                  <div className="flex items-center bg-muted rounded-md p-0.5">
+                    <button onClick={() => setMode('pic')} className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition ${mode === 'pic' ? 'bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm' : 'text-muted-foreground'}`}><LayoutGrid className="w-2.5 h-2.5 inline mr-0.5" />Pick</button>
+                    <button onClick={() => setMode('table')} className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition ${mode === 'table' ? 'bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm' : 'text-muted-foreground'}`}><List className="w-2.5 h-2.5 inline mr-0.5" />Table</button>
+                  </div>
+                </div>
+
+                {mode === 'pic' ? (
+                  (() => {
+                    const sel = pickSel || { productId: 0, qty: 1, price: '', disc: '0' }
+                    const selProd = sel.productId ? prodById.get(String(sel.productId)) : undefined
+                    const items = draftPickerItems(dr.warehouseId)
+                    return (<div className="space-y-1.5">
+                      <div className="relative"><Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Filter products..." value={pickSearch} onChange={e => setPickSearch(e.target.value)} className="h-6 text-[11px] pl-7" /></div>
+                      {/* Mobile: stacked form */}
+                      <div className="sm:hidden rounded-md border border-dashed border-emerald-300 dark:border-emerald-700 p-2 space-y-1.5">
+                        <PaginatedCombobox
+                          items={items}
+                          value={sel.productId ? String(sel.productId) : ''}
+                          onChange={v => setPickSel({ productId: parseInt(v), qty: 1, price: String(prodById.get(v)?.price ?? ''), disc: '0' })}
+                          placeholder="Select product..."
+                          modalTitle="Select Product"
+                          modalDescription="Search by name or SKU — filter by category or in-stock only."
+                          filters={prodPickerFilters(dr.warehouseId)}
+                          size="sm"
+                        />
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <div><Label className="text-[9px] text-muted-foreground">Qty (max {sel.productId ? availForDraft(dr, sel.productId) : '—'})</Label><Input type="number" min={1} value={sel.qty || 1} onChange={e => setPickSel({ ...sel, qty: parseInt(e.target.value) || 1 })} className="h-7 text-[11px] text-right" /></div>
+                          <div><Label className="text-[9px] text-muted-foreground">Price</Label><Input type="number" step="0.01" value={sel.price} onChange={e => setPickSel({ ...sel, price: e.target.value })} placeholder={selProd ? String(selProd.price) : '0.00'} className="h-7 text-[11px] text-right" /></div>
+                          <div><Label className="text-[9px] text-muted-foreground">Line disc</Label><Input type="number" step="0.01" value={sel.disc} onChange={e => setPickSel({ ...sel, disc: e.target.value })} className="h-7 text-[11px] text-right" /></div>
+                        </div>
+                        <Button size="sm" disabled={!sel.productId || availForDraft(dr, sel.productId) <= 0} onClick={() => doPickAdd(dr)} className="h-7 text-[11px] bg-emerald-600 text-white w-full"><Plus className="w-3 h-3 mr-1" />Add to draft</Button>
+                      </div>
+                      {/* Desktop: table row */}
+                      <div className="hidden sm:block rounded-md border overflow-hidden"><Table><TableHeader><TableRow>
+                        <TableHead className="h-5 text-[10px]">Product</TableHead><TableHead className="h-5 text-[10px] text-right w-16">In Stock</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Qty</TableHead><TableHead className="h-5 text-[10px] text-right w-24">Price</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Line disc</TableHead><TableHead className="h-5 w-10"></TableHead>
+                      </TableRow></TableHeader><TableBody><TableRow className="border-dashed border-b-emerald-300 dark:border-b-emerald-700">
+                        <TableCell className="py-0.5">
+                          <PaginatedCombobox
+                            items={items}
+                            value={sel.productId ? String(sel.productId) : ''}
+                            onChange={v => setPickSel({ productId: parseInt(v), qty: 1, price: String(prodById.get(v)?.price ?? ''), disc: '0' })}
+                            placeholder="Select product..."
+                            modalTitle="Select Product"
+                            modalDescription="Search by name or SKU — filter by category or in-stock only."
+                            filters={prodPickerFilters(dr.warehouseId)}
+                            size="xs"
+                          />
+                        </TableCell>
+                        <TableCell className="py-0.5 text-[11px] text-right font-mono">{sel.productId ? <span className={availForDraft(dr, sel.productId) > 0 ? 'text-emerald-600' : 'text-red-500'}>{availForDraft(dr, sel.productId)}</span> : '—'}</TableCell>
+                        <TableCell className="py-0.5"><Input type="number" min={1} value={sel.qty || 1} onChange={e => setPickSel({ ...sel, qty: parseInt(e.target.value) || 1 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
+                        <TableCell className="py-0.5"><Input type="number" step="0.01" value={sel.price} onChange={e => setPickSel({ ...sel, price: e.target.value })} placeholder={selProd ? String(selProd.price) : '0.00'} className="h-5 text-[11px] w-24 text-right" /></TableCell>
+                        <TableCell className="py-0.5"><Input type="number" step="0.01" value={sel.disc} onChange={e => setPickSel({ ...sel, disc: e.target.value })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
+                        <TableCell className="py-0.5 text-right"><Button size="sm" disabled={!sel.productId || availForDraft(dr, sel.productId) <= 0} onClick={() => doPickAdd(dr)} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5"><Plus className="w-2.5 h-2.5" /></Button></TableCell>
+                      </TableRow></TableBody></Table></div>
+                    </div>)
+                  })()
+                ) : (
+                  // ── Table mode: each product = its own row, paginated ──
+                  (() => {
+                    const q = pickSearch.trim().toLowerCase()
+                    const list = activeProducts.filter(p => !q || p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q))
+                    const tp = Math.max(1, Math.ceil(list.length / SALE_PRODUCTS_PER_PAGE)); const sp = Math.min(prodPage, tp)
+                    const pagedProds = list.slice((sp - 1) * SALE_PRODUCTS_PER_PAGE, sp * SALE_PRODUCTS_PER_PAGE)
+                    return (<div>
+                      <div className="relative mb-1.5"><Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Filter products..." value={pickSearch} onChange={e => { setPickSearch(e.target.value); setProdPage(1) }} className="h-6 text-[11px] pl-7" /></div>
+                      {/* Mobile: stacked cards */}
+                      <div className="sm:hidden space-y-1.5">
+                        {pagedProds.map(prod => { const inp = getRowIn(prod); const stk = availForDraft(dr, prod.id)
+                          return (<div key={prod.id} className="rounded-md border p-2 space-y-1.5">
+                            <div className="flex items-center justify-between gap-2"><div className="text-[11px] min-w-0"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></div><span className={`text-[11px] font-mono font-semibold shrink-0 ${stk > 0 ? 'text-emerald-600' : 'text-red-500'}`}>{stk}</span></div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <div><Label className="text-[9px] text-muted-foreground">Qty</Label><Input type="number" min={1} max={stk} value={inp.qty} onChange={e => updateRowIn(prod.id, { qty: parseInt(e.target.value) || 1 })} className="h-6 text-[11px] text-right" /></div>
+                              <div><Label className="text-[9px] text-muted-foreground">Price</Label><Input type="number" step="0.01" value={inp.price} onChange={e => updateRowIn(prod.id, { price: e.target.value })} className="h-6 text-[11px] text-right" /></div>
+                              <div><Label className="text-[9px] text-muted-foreground">Disc</Label><Input type="number" step="0.01" value={inp.disc} onChange={e => updateRowIn(prod.id, { disc: e.target.value })} className="h-6 text-[11px] text-right" /></div>
+                            </div>
+                            <Button size="sm" disabled={stk <= 0} onClick={() => doRowAdd(dr, prod)} className="h-6 text-[10px] bg-emerald-600 text-white w-full"><Plus className="w-3 h-3 mr-1" />Add</Button>
+                          </div>) })}
+                      </div>
+                      {/* Desktop: table */}
+                      <div className="hidden sm:block rounded-md border overflow-hidden"><Table><TableHeader><TableRow>
+                        <TableHead className="h-5 text-[10px]">Product</TableHead><TableHead className="h-5 text-[10px] text-right w-16">Avail</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Qty</TableHead><TableHead className="h-5 text-[10px] text-right w-24">Price</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Line disc</TableHead><TableHead className="h-5 w-10"></TableHead>
+                      </TableRow></TableHeader><TableBody>
+                        {pagedProds.map(prod => { const inp = getRowIn(prod); const stk = availForDraft(dr, prod.id)
+                          return (<TableRow key={prod.id}>
+                            <TableCell className="py-0.5 text-[11px]"><span className="font-medium">{prod.name}</span> <span className="text-muted-foreground font-mono text-[10px]">{prod.sku}</span></TableCell>
+                            <TableCell className="py-0.5 text-[11px] text-right font-mono"><span className={stk > 0 ? 'text-emerald-600' : 'text-red-500'}>{stk}</span></TableCell>
+                            <TableCell className="py-0.5"><Input type="number" min={1} max={stk} value={inp.qty} onChange={e => updateRowIn(prod.id, { qty: parseInt(e.target.value) || 1 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
+                            <TableCell className="py-0.5"><Input type="number" step="0.01" value={inp.price} onChange={e => updateRowIn(prod.id, { price: e.target.value })} className="h-5 text-[11px] w-24 text-right" /></TableCell>
+                            <TableCell className="py-0.5"><Input type="number" step="0.01" value={inp.disc} onChange={e => updateRowIn(prod.id, { disc: e.target.value })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
+                            <TableCell className="py-0.5 text-right"><Button size="sm" disabled={stk <= 0} onClick={() => doRowAdd(dr, prod)} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5"><Plus className="w-2.5 h-2.5" /></Button></TableCell>
+                          </TableRow>) })}
+                      </TableBody></Table></div>
+                      <Pager page={sp} totalPages={tp} onPageChange={setProdPage} />
+                    </div>)
+                  })()
+                )}
+              </div>
+            </div>)}
+          </CardContent></Card>
+        )
+      })}
+
+      {/* ── Completed sale cards (expandable, stock-out style) ── */}
+      {paged.length === 0 && drafts.length === 0 && <div className="text-center text-sm text-muted-foreground py-8">No sales match the filters.</div>}
       {paged.map(s => { const isExp = expanded === s.id; const isExpanding = expandingId === s.id; const allItems = s.items || []; const itemCount = allItems.length
         return (<Card key={s.id} className="shadow-sm"><CardContent className="p-2.5">
-          <div className="flex items-center justify-between cursor-pointer" onClick={() => { if (isExp) { setExpanded(null) } else { setExpandingId(s.id); setTimeout(() => { setExpanded(s.id); setExpandingId(null) }, 200) } }}>
+          <div className="flex items-center justify-between cursor-pointer" onClick={() => toggleExpand(s.id)}>
             <div className="flex items-center gap-1.5">{isExpanding ? <Loader2 className="w-3 h-3 animate-spin text-emerald-500" /> : <ChevronRight className={`w-3.5 h-3.5 text-emerald-500 transition-transform ${isExp ? 'rotate-90' : ''}`} />}
               <div className="flex items-center gap-1.5 flex-wrap"><span className="font-mono text-xs font-semibold">{s.saleCode}</span>{s.customerName && s.customerName !== s.saleCode && <span className="text-xs font-semibold">{s.customerName}</span>}{saleStatusBadge(s.status)}<span className="text-[10px] text-muted-foreground">{itemCount} item{itemCount !== 1 ? 's' : ''}</span></div>
             </div>
             <div className="flex items-center gap-1">
               <span className="text-xs font-bold">{money(s.total)}</span>
               <span className="text-[10px] text-muted-foreground">{new Date(s.createdAt).toLocaleDateString()}</span>
-              <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); openDetail(s) }} className="h-5 w-5 p-0 text-emerald-600" title="Receipt details"><Receipt className="w-2.5 h-2.5" /></Button>
+              <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); setDetail(s) }} className="h-5 w-5 p-0 text-emerald-600" title="Receipt details"><Receipt className="w-2.5 h-2.5" /></Button>
               <Button size="sm" variant="ghost" onClick={e => { e.stopPropagation(); printReceipt(s) }} className="h-5 w-5 p-0 text-muted-foreground" title="Print receipt"><Printer className="w-2.5 h-2.5" /></Button>
             </div>
           </div>
@@ -814,8 +955,8 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
               <span className="flex items-center gap-0.5">{new Date(s.createdAt).toLocaleString()}</span>
             </div>
 
-            {/* ── Items (mobile: stacked cards / desktop: table), paginated 5/page ── */}
-            {(() => { const totalPages = Math.max(1, Math.ceil(allItems.length / SALE_ITEMS_PER_PAGE)); const pg = Math.min(itemsPage[s.id] || 1, totalPages)
+            {/* ── Items (mobile: stacked cards / desktop: table), paginated ── */}
+            {(() => { const tp = Math.max(1, Math.ceil(allItems.length / SALE_ITEMS_PER_PAGE)); const pg = Math.min(itemsPage[s.id] || 1, tp)
               const pagedItems = allItems.slice((pg - 1) * SALE_ITEMS_PER_PAGE, pg * SALE_ITEMS_PER_PAGE)
               const totalQty = allItems.reduce((sum, it) => sum + it.quantity, 0)
               return (<div>
@@ -854,7 +995,7 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
                       </TableRow>
                     ))}
                   </TableBody></Table></div>
-                  <Pager page={pg} totalPages={totalPages} onPageChange={p => setItemsPage(m => ({ ...m, [s.id]: p }))} />
+                  <Pager page={pg} totalPages={tp} onPageChange={p_ => setItemsPage(m => ({ ...m, [s.id]: p_ }))} />
                 </>) : <div className="text-[10px] text-muted-foreground text-center py-2">No items</div>}
               </div>)})()}
 
@@ -912,7 +1053,7 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
             {/* ── Actions ── */}
             <div className="flex flex-wrap gap-1.5">
               <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); printReceipt(s) }} className="h-6 text-[10px] px-1.5"><Printer className="w-2.5 h-2.5 mr-0.5" />Print receipt</Button>
-              <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openDetail(s) }} className="h-6 text-[10px] px-1.5"><Receipt className="w-2.5 h-2.5 mr-0.5" />Receipt</Button>
+              <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); setDetail(s) }} className="h-6 text-[10px] px-1.5"><Receipt className="w-2.5 h-2.5 mr-0.5" />Receipt</Button>
               {canEdit && s.balanceDue > 0.005 && s.status !== 'voided' && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openPay(s) }} className="h-6 text-[10px] px-1.5 text-emerald-600 border-emerald-300 dark:border-emerald-700"><Wallet className="w-2.5 h-2.5 mr-0.5" />Add payment</Button>}
               {canEdit && s.status !== 'voided' && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); openReturn(s) }} className="h-6 text-[10px] px-1.5 text-amber-600 border-amber-300 dark:border-amber-700"><Undo2 className="w-2.5 h-2.5 mr-0.5" />Return</Button>}
               {canDelete && s.status !== 'voided' && !(s.returns || []).length && <Button size="sm" variant="outline" onClick={e => { e.stopPropagation(); voidSale(s) }} className="h-6 text-[10px] px-1.5 text-red-600 border-red-300 dark:border-red-700"><Ban className="w-2.5 h-2.5 mr-0.5" />Void</Button>}
@@ -921,6 +1062,167 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
         </CardContent></Card>)
       })}
       <Pager page={safePage} totalPages={totalPages} onPageChange={setPage} total={filtered.length} />
+
+      {/* ── New / edit draft recorder modal (mirrors the stock-out recorder dialog) ── */}
+      <FullModal open={draftDlg.open} onOpenChange={o => setDraftDlg(s => ({ ...s, open: o }))}
+        title={<span className="flex items-center gap-2"><ShoppingBag className="w-5 h-5 text-emerald-600" />{draftDlg.editing ? 'Edit Draft Sale' : 'New Sale — Draft Recorder'}</span>}
+        description="Choose the warehouse and the customer (or a walk-in name), then add items in the list — exactly like a stock-out recorder."
+        widthClass="max-w-lg">
+        <div className="space-y-3">
+          <div><Label className="text-xs">Warehouse *</Label>
+            <PaginatedCombobox
+              items={warehouses.map(w => ({ value: String(w.id), label: w.name, sublabel: w.code }))}
+              value={draftDlg.warehouseId}
+              onChange={v => setDraftDlg(s => ({ ...s, warehouseId: v }))}
+              placeholder="Select warehouse..."
+              modalTitle="Select Warehouse"
+              modalDescription="The warehouse decides which enterprise's taxes (ታክስ) apply at checkout."
+              filters={whFilters}
+            /></div>
+          <div><Label className="text-xs">Customer</Label>
+            <PaginatedCombobox
+              items={custPickerItems}
+              value={draftDlg.customerId}
+              onChange={v => setDraftDlg(s => ({ ...s, customerId: v === '' ? '' : v, walkInName: v === '' ? s.walkInName : '' }))}
+              placeholder="Walk-in (no customer)"
+              noneLabel="Walk-in (no customer)"
+              modalTitle="Select Customer"
+              modalDescription="Credit sales (balance due) require a registered customer."
+              filters={[
+                { key: 'debt', label: 'Has debt only', match: it => (customers.find(c => String(c.id) === it.value)?.debt ?? 0) > 0 },
+              ]}
+            /></div>
+          <div><Label className="text-xs">Walk-in name (optional)</Label>
+            <Input value={draftDlg.walkInName} onChange={e => setDraftDlg(s => ({ ...s, walkInName: e.target.value }))} placeholder="e.g. Jane" className="h-9 text-xs" disabled={!!draftDlg.customerId} /></div>
+          <div><Label className="text-xs">Notes</Label>
+            <Textarea value={draftDlg.notes} onChange={e => setDraftDlg(s => ({ ...s, notes: e.target.value }))} placeholder="Optional notes for this sale..." className="text-xs" rows={2} /></div>
+          <Button className="w-full bg-emerald-600 hover:bg-emerald-700 text-white" onClick={submitDraftDlg}>
+            {draftDlg.editing ? 'Save draft' : 'Create draft recorder'}
+          </Button>
+        </div>
+      </FullModal>
+
+      {/* ── Checkout modal (payments + ታክስ) ── */}
+      <FullModal open={!!coDraft && !!checkout} onOpenChange={o => { if (!o && !checkout?.submitting) setCheckout(null) }}
+        title={<span className="flex items-center gap-2"><Wallet className="w-5 h-5 text-emerald-600" />Checkout — Draft Sale #D{coDraft?.seq} · {money(coTotal)}</span>}
+        description={`${coDraft?.items.length || 0} item(s) · ${coWh?.name || ''}${coCust ? ` · ${coCust.name}` : coDraft?.walkInName ? ` · Walk-in: ${coDraft.walkInName}` : ' · Walk-in'}`}
+        widthClass="max-w-2xl">
+        {coDraft && checkout && (
+          <div className="space-y-3">
+            {/* items summary */}
+            <div className="rounded-md border overflow-hidden"><Table><TableHeader><TableRow>
+              <TableHead className="h-7 text-[10px]">Product</TableHead><TableHead className="h-7 text-[10px] text-right w-14">Qty</TableHead>
+              <TableHead className="h-7 text-[10px] text-right w-20">Price</TableHead><TableHead className="h-7 text-[10px] text-right w-20">Disc</TableHead>
+              <TableHead className="h-7 text-[10px] text-right w-24">Line total</TableHead>
+            </TableRow></TableHeader><TableBody>
+              {coDraft.items.map(it => (
+                <TableRow key={it.tempId}>
+                  <TableCell className="py-1 text-[11px] font-medium">{prodById.get(String(it.productId))?.name || `#${it.productId}`}</TableCell>
+                  <TableCell className="py-1 text-[11px] text-right font-mono">{it.quantity}</TableCell>
+                  <TableCell className="py-1 text-[11px] text-right">{money(it.unitPrice)}</TableCell>
+                  <TableCell className="py-1 text-[11px] text-right text-muted-foreground">{it.discount ? money(it.discount) : '—'}</TableCell>
+                  <TableCell className="py-1 text-[11px] text-right font-medium">{money(it.unitPrice * it.quantity - it.discount)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody></Table></div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div><Label className="text-[10px] text-muted-foreground flex items-center gap-1"><Percent className="w-3 h-3" />Sale discount (after line discounts)</Label>
+                <Input type="number" step="0.01" value={checkout.saleDiscount} onChange={e => setCheckout(c => c ? { ...c, saleDiscount: e.target.value } : c)} className="h-8 text-xs" /></div>
+              <div className="flex items-end"><span className="text-[10px] text-muted-foreground">Taxes (ታክስ) apply on the discounted base ({money(coBase)}).</span></div>
+            </div>
+
+            {/* Per-sale taxes (ታክስ) */}
+            <div className="border rounded-md p-2 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-[10px] text-muted-foreground">Taxes (ታክስ)</Label>
+                {coTaxes.length > 0 && <span className="text-[9px] text-muted-foreground">{coRows.length} of {coTaxes.length} applied</span>}
+              </div>
+              {coTaxes.map(t => {
+                const sel = checkout.taxSel[t.taxKey] || { on: false, rate: String(t.rate) }
+                const r = Math.max(0, Math.min(100, Number(sel.rate) || 0))
+                const amt = sel.on && r > 0 ? round2(coBase * r / 100) : 0
+                return (
+                  <div key={t.id} className="flex items-center gap-1.5">
+                    <Switch checked={sel.on} title={`${t.nameEn} — ${t.nameAm}`}
+                      onCheckedChange={v => setCheckout(c => c ? { ...c, taxSel: { ...c.taxSel, [t.taxKey]: { ...(c.taxSel[t.taxKey] || { rate: String(t.rate) }), on: v } } } : c)} />
+                    <div className="flex-1 min-w-0" title={`${t.nameEn} — ${t.nameAm}`}>
+                      <div className="text-[11px] font-semibold leading-tight truncate">{t.nameEn}</div>
+                      <div className="text-[9px] text-muted-foreground truncate">{t.nameAm}</div>
+                    </div>
+                    <Input type="number" step="0.01" min="0" max="100" value={sel.rate} disabled={!sel.on} title="Rate % for this sale"
+                      onChange={e => setCheckout(c => c ? { ...c, taxSel: { ...c.taxSel, [t.taxKey]: { ...(c.taxSel[t.taxKey] || { on: true }), rate: e.target.value } } } : c)}
+                      className="h-7 w-14 text-xs px-1" />
+                    <span className="text-right text-[11px] font-medium w-14 shrink-0" title="Tax amount">{money(amt)}</span>
+                  </div>
+                )
+              })}
+              {!coTaxes.length && <div className="text-[10px] text-muted-foreground">No taxes enabled for POS — manage them in Tax Center.</div>}
+            </div>
+
+            {/* Payments */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label className="text-[10px] text-muted-foreground">Payments</Label>
+                <div className="flex gap-1">
+                  {PAYMENT_METHODS.slice(0, 4).map(m => (
+                    <button key={m.value} onClick={() => setCheckout(c => c ? { ...c, payments: [...c.payments, { method: m.value, amount: '', reference: '' }] } : c)} title={`Add ${m.label}`}
+                      className="px-1.5 py-1 rounded-md border text-[10px] hover:border-emerald-400 hover:text-emerald-600 flex items-center gap-1"><m.icon className="w-3 h-3" /></button>
+                  ))}
+                </div>
+              </div>
+              {(checkout.payments || []).map((p, i) => (
+                <div key={i} className="flex items-center gap-1.5">
+                  <div className="flex-1"><PaginatedCombobox
+                    items={methodItems}
+                    value={p.method}
+                    onChange={v => setCheckout(c => c ? { ...c, payments: c.payments.map((x, j) => j === i ? { ...x, method: v } : x) } : c)}
+                    size="sm" modalTitle="Payment Method" /></div>
+                  <Input type="number" step="0.01" placeholder="0.00" value={p.amount}
+                    onChange={e => setCheckout(c => c ? { ...c, payments: c.payments.map((x, j) => j === i ? { ...x, amount: e.target.value } : x) } : c)} className="h-7 text-xs w-24" />
+                  <Input placeholder="Ref" value={p.reference}
+                    onChange={e => setCheckout(c => c ? { ...c, payments: c.payments.map((x, j) => j === i ? { ...x, reference: e.target.value } : x) } : c)} className="h-7 text-xs w-20" />
+                  <button onClick={() => setCheckout(c => c ? { ...c, payments: c.payments.filter((_, j) => j !== i) } : c)} className="text-red-500 hover:text-red-600"><Trash2 className="w-3 h-3" /></button>
+                </div>
+              ))}
+              {coTotal > 0 && !(checkout.payments || []).length && (
+                <Button size="sm" variant="outline" className="w-full h-7 text-[11px]" onClick={() => setCheckout(c => c ? { ...c, payments: [{ method: 'cash', amount: String(coTotal), reference: '' }] } : c)}>+ Add payment row</Button>
+              )}
+              <div className="flex flex-wrap gap-1">
+                <button onClick={() => setCheckout(c => c ? { ...c, payments: [{ method: 'cash', amount: String(coTotal), reference: '' }] } : c)} disabled={coTotal <= 0}
+                  className="px-2 py-1 rounded-md bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full cash</button>
+                <button onClick={() => setCheckout(c => c ? { ...c, payments: [{ method: 'card', amount: String(coTotal), reference: '' }] } : c)} disabled={coTotal <= 0}
+                  className="px-2 py-1 rounded-md bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400 text-[10px] font-medium hover:brightness-95 disabled:opacity-50">Full card</button>
+                {coCust && coBalance > 0.005 && (checkout.payments || []).length > 0 && (
+                  <span className="px-2 py-1 rounded-md bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400 text-[10px] font-medium">Credit {money(coBalance)} → {coCust.name}</span>
+                )}
+              </div>
+            </div>
+
+            {/* Totals */}
+            <div className="border rounded-md p-2.5 space-y-1 text-xs bg-muted/30">
+              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(coSubtotal)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="text-red-600">-{money(coDisc)}</span></div>
+              {coRows.map(r => (
+                <div key={`tot-${r.cfg.taxKey}`} className="flex justify-between" title={r.cfg.nameAm}>
+                  <span className="text-muted-foreground truncate">{r.cfg.nameEn} ({r.rate}%)</span><span>{money(r.amount)}</span>
+                </div>
+              ))}
+              <div className="flex justify-between text-sm font-bold border-t pt-1"><span>Total</span><span className="text-emerald-700 dark:text-emerald-400">{money(coTotal)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span>{money(coPaid)}</span></div>
+              {coChange > 0 && <div className="flex justify-between text-emerald-600 font-semibold"><span>Change due</span><span>{money(coChange)}</span></div>}
+              {coBalance > 0.005 && <div className="flex justify-between text-amber-600 font-semibold"><span>Balance (credit)</span><span>{money(coBalance)}</span></div>}
+              {coBalance > 0.005 && !coCust && <div className="text-[10px] text-red-500 flex items-center gap-1"><AlertTriangle className="w-3 h-3" />Select a customer for credit sales (edit the draft)</div>}
+            </div>
+
+            <Button onClick={completeSale} disabled={checkout.submitting || !coDraft.items.length || (coBalance > 0.005 && !coCust) || coChange > 0}
+              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white h-9">
+              {checkout.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <CheckCircle2 className="w-4 h-4 mr-2" />}
+              Complete Sale — {money(coTotal)}
+            </Button>
+          </div>
+        )}
+      </FullModal>
 
       <SaleDetailModal sale={detail} open={!!detail} onOpenChange={o => { if (!o) setDetail(null) }}
         onPayment={s => { setDetail(null); openPay(s) }} onReturn={s => { setDetail(null); openReturn(s) }} onVoid={voidSale}
@@ -935,10 +1237,7 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-2">
               <div><Label className="text-xs">Method</Label>
-                <Select value={payDlg.method} onValueChange={v => setPayDlg(p => ({ ...p, method: v }))}>
-                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
-                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
-                </Select></div>
+                <PaginatedCombobox items={methodItems} value={payDlg.method} onChange={v => setPayDlg(p => ({ ...p, method: v }))} modalTitle="Payment Method" /></div>
               <div><Label className="text-xs">Amount (max {money(payDlg.sale.balanceDue)})</Label>
                 <Input type="number" step="0.01" value={payDlg.amount} onChange={e => setPayDlg(p => ({ ...p, amount: e.target.value }))} className="h-9 text-xs" /></div>
             </div>
@@ -986,17 +1285,9 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
             </Table>
             <div className="grid sm:grid-cols-2 gap-2">
               <div><Label className="text-xs">Refund method</Label>
-                <Select value={retDlg.refundMethod} onValueChange={v => setRetDlg(r => ({ ...r, refundMethod: v }))}>
-                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
-                  <SelectContent>{PAYMENT_METHODS.map(m => <SelectItem key={m.value} value={m.value} className="text-xs">{m.label}</SelectItem>)}</SelectContent>
-                </Select></div>
+                <PaginatedCombobox items={methodItems} value={retDlg.refundMethod} onChange={v => setRetDlg(r => ({ ...r, refundMethod: v }))} modalTitle="Refund Method" /></div>
               <div><Label className="text-xs">Reason</Label>
-                <Select value={retDlg.reason} onValueChange={v => setRetDlg(r => ({ ...r, reason: v }))}>
-                  <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {['customer_return', 'damaged', 'wrong_item', 'warranty', 'price_adjustment'].map(r => <SelectItem key={r} value={r} className="text-xs">{r.replace(/_/g, ' ')}</SelectItem>)}
-                  </SelectContent>
-                </Select></div>
+                <PaginatedCombobox items={RETURN_REASONS} value={retDlg.reason} onChange={v => setRetDlg(r => ({ ...r, reason: v }))} modalTitle="Return Reason" /></div>
             </div>
             <Button className="w-full bg-amber-600 hover:bg-amber-700 text-white" disabled={retDlg.submitting} onClick={submitReturn}>
               {retDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : null}Record Return
@@ -1006,6 +1297,27 @@ function HistoryView({ d }: { d: ReturnType<typeof useSalesData> }) {
       </FullModal>
     </div>
   )
+}
+
+/** Print a draft sale (pending items) — mirrors the stock-out recorder print. */
+function printDraftReceipt(dr: Draft, warehouses: WH[], customers: Cust[]) {
+  const w = window.open('', '_blank', 'width=800,height=600')
+  if (!w) { toast({ title: 'Popup blocked — allow popups to print', variant: 'destructive' }); return }
+  const wh = warehouses.find(x => x.id === dr.warehouseId)
+  const cust = dr.customerId ? customers.find(c => c.id === dr.customerId) : null
+  const rows = dr.items.map(it =>
+    `<tr><td>#${it.productId}</td><td style="text-align:right">${it.quantity}</td><td style="text-align:right">${money(it.unitPrice)}</td><td style="text-align:right">${money(it.discount)}</td><td style="text-align:right">${money(it.unitPrice * it.quantity - it.discount)}</td></tr>`).join('')
+  const subtotal = dr.items.reduce((s, i) => s + i.unitPrice * i.quantity - i.discount, 0)
+  w.document.write(`<!doctype html><html><head><title>Draft Sale #D${dr.seq}</title><style>body{font-family:system-ui,sans-serif;padding:24px}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #e2e8f0;padding:6px 10px;text-align:left;font-size:13px}th{background:#f1f5f9;font-weight:600}.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600;background:#fef3c7;color:#92400e}h2{font-size:18px;margin:0}p{color:#64748b;font-size:13px;margin:4px 0}.summary{margin-top:8px;font-size:13px;color:#334155;font-weight:600}</style></head><body>`)
+  w.document.write(`<h2>Draft Sale #D${dr.seq}</h2><p>${new Date(dr.createdAt).toLocaleString()}</p><p>Warehouse: ${wh?.name || '—'} · Customer: ${cust?.name || dr.walkInName || 'Walk-in'}</p>`)
+  if (dr.notes) w.document.write(`<p>Notes: ${dr.notes}</p>`)
+  w.document.write(`<p><span class="badge">DRAFT — not yet completed</span></p>`)
+  w.document.write('<table><thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Price</th><th style="text-align:right">Disc</th><th style="text-align:right">Line total</th></tr></thead><tbody>')
+  w.document.write(rows)
+  w.document.write(`</tbody></table><p class="summary">Items: ${dr.items.length} · Subtotal: ${money(subtotal)}</p></body></html>`)
+  w.document.close()
+  w.focus()
+  setTimeout(() => w.print(), 250)
 }
 
 // ─── Customers view ──────────────────────────────────────────
@@ -1279,7 +1591,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
-              <Select value={granularity} onValueChange={setGranularity}><SelectTrigger className="h-8 text-xs w-24"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="day" className="text-xs">Day</SelectItem><SelectItem value="week" className="text-xs">Week</SelectItem><SelectItem value="month" className="text-xs">Month</SelectItem></SelectContent></Select></div>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
             {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2">
@@ -1370,7 +1682,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
-              <Select value={granularity} onValueChange={setGranularity}><SelectTrigger className="h-8 text-xs w-24"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="day" className="text-xs">Day</SelectItem><SelectItem value="week" className="text-xs">Week</SelectItem><SelectItem value="month" className="text-xs">Month</SelectItem></SelectContent></Select></div>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
             {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -1454,7 +1766,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Top N</Label>
-              <Select value={limit} onValueChange={setLimit}><SelectTrigger className="h-8 text-xs w-20"><SelectValue /></SelectTrigger><SelectContent>{['5', '10', '20', '50'].map(n => <SelectItem key={n} value={n} className="text-xs">{n}</SelectItem>)}</SelectContent></Select></div>
+              <PaginatedCombobox items={['5', '10', '20', '50'].map(n => ({ value: n, label: n }))} value={limit} onChange={setLimit} triggerClassName="w-20" modalTitle="Top N" /></div>
             {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
           </div>
           <div className="grid lg:grid-cols-2 gap-3">
@@ -1925,7 +2237,8 @@ function TaxCenterView({ d }: { d: ReturnType<typeof useSalesData> }) {
               value={String(currentEid ?? '')}
               onChange={v => { setEntId(v); loadTaxes(parseInt(v, 10)) }}
               placeholder="Select enterprise"
-              contentClassName="w-56"
+              modalTitle="Select Enterprise"
+              modalDescription="Each enterprise keeps its own ታክስ configuration for all 10 Ethiopian tax types."
             /></div>
           <span className="text-[10px] text-muted-foreground pb-1.5">In POS, the selected warehouse's enterprise decides which taxes apply at checkout.</span>
         </div>
@@ -1985,7 +2298,6 @@ function TaxCenterView({ d }: { d: ReturnType<typeof useSalesData> }) {
 
 export default function SalesSection({ view }: { view: 'sales' | 'customers' | 'reports' | 'taxes' }) {
   const d = useSalesData()
-  const [tab, setTab] = useState('pos')
   if (view === 'customers') {
     return (
       <div className="space-y-3">
@@ -2022,24 +2334,17 @@ export default function SalesSection({ view }: { view: 'sales' | 'customers' | '
       </div>
     )
   }
+  // Sales — 100% the Stock-Out experience: one expandable recorder list with
+  // "+ New Sale" draft recorders, Pick/Table add-item modes, checkout with
+  // payments + ታክስ, and the completed-sale history in the same list.
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between flex-wrap gap-2">
-        <div className="flex items-center gap-2">
-          <ShoppingBag className="w-5 h-5 text-emerald-600" />
-          <h1 className="text-lg font-bold">Sales</h1>
-          <span className="text-xs text-muted-foreground">point of sale · history · payments · returns · taxes</span>
-        </div>
-        <Button size="sm" onClick={() => setTab('pos')} className="bg-gradient-to-r from-emerald-500 to-emerald-600 text-white h-7 text-xs"><Plus className="w-3 h-3 mr-1" />New Sale</Button>
+      <div className="flex items-center gap-2">
+        <ShoppingBag className="w-5 h-5 text-emerald-600" />
+        <h1 className="text-lg font-bold">Sales</h1>
+        <span className="text-xs text-muted-foreground">draft recorders · point of sale · payments · returns · taxes (ታክስ)</span>
       </div>
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="h-9">
-          <TabsTrigger value="pos" className="text-xs gap-1"><ShoppingBag className="w-3.5 h-3.5" />New Sale (POS)</TabsTrigger>
-          <TabsTrigger value="history" className="text-xs gap-1"><Receipt className="w-3.5 h-3.5" />Sales History</TabsTrigger>
-        </TabsList>
-        <TabsContent value="pos" className="mt-3"><PosView d={d} /></TabsContent>
-        <TabsContent value="history" className="mt-3"><HistoryView d={d} /></TabsContent>
-      </Tabs>
+      <SalesView d={d} />
     </div>
   )
 }

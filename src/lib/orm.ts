@@ -573,7 +573,12 @@ function makeModelClient(model: string) {
       const w = compileWhere(model, args.where)
       const byCols = args.by.map(b => `\`${b}\``).join(', ')
       const countCols = args._count ? Object.keys(args._count).map(c => `count(\`${c}\`) AS \`_count_${c}\``).join(', ') : ''
-      const sql = `SELECT ${byCols}${countCols ? ', ' + countCols : ''} FROM \`${model}\` WHERE ${w.sql} GROUP BY ${byCols}`
+      // Aggregates beside counts (SUM is used by the customer debt roll-up:
+      // db.customers.findMany → _sum.balanceDue). Without these columns the
+      // caller's `_sum` silently read as undefined → debts always showed 0.
+      const sumCols = args._sum ? Object.keys(args._sum).map(f => `sum(\`${f}\`) AS \`_sum_${f}\``).join(', ') : ''
+      const extra = [countCols, sumCols].filter(Boolean).join(', ')
+      const sql = `SELECT ${byCols}${extra ? ', ' + extra : ''} FROM \`${model}\` WHERE ${w.sql} GROUP BY ${byCols}`
       const rows = await dbAll<Record<string, unknown>>(sql, w.params)
       return rows.map(r => {
         const out: Record<string, unknown> = {}
@@ -585,6 +590,14 @@ function makeModelClient(model: string) {
           const cnt: Record<string, number> = {}
           for (const c of Object.keys(args._count)) cnt[c] = Number(r[`_count_${c}`] ?? 0)
           out._count = cnt
+        }
+        if (args._sum) {
+          const sum: Record<string, number | null> = {}
+          for (const f of Object.keys(args._sum)) {
+            const v = r[`_sum_${f}`]
+            sum[f] = v === null || v === undefined ? null : Number(v)
+          }
+          out._sum = sum
         }
         return out
       })
