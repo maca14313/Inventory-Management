@@ -251,6 +251,7 @@ export const MODELS: Record<string, ModelDef> = {
       lots: { kind: 'ToMany', relatedModel: 'Lot', relatedFk: 'enterpriseId' },
       attachments: { kind: 'ToMany', relatedModel: 'Attachment', relatedFk: 'enterpriseId' },
       taxConfigs: { kind: 'ToMany', relatedModel: 'TaxConfig', relatedFk: 'enterpriseId' },
+      expenses: { kind: 'ToMany', relatedModel: 'Expense', relatedFk: 'enterpriseId' },
     },
   },
   Branch: {
@@ -368,7 +369,7 @@ export const MODELS: Record<string, ModelDef> = {
       quantity: { type: 'int' }, remainingQty: { type: 'int' },
       unit: { type: 'string', default: 'piece' }, costPerUnit: FLT,
       supplierName: STRN, source: { type: 'string' }, sourceRef: STRN, notes: STRN,
-      conditionId: INTN, receivedDate: DT, closedAt: DTN, createdAt: DT, updatedAt: DT,
+      conditionId: INTN, receivedDate: DT, expiryDate: INTN, closedAt: DTN, createdAt: DT, updatedAt: DT,
     },
     relations: {
       product: { kind: 'toOne', fk: 'productId', relatedModel: 'Product' },
@@ -652,6 +653,19 @@ export const MODELS: Record<string, ModelDef> = {
     },
     compoundUniques: { saleId_taxKey: ['saleId', 'taxKey'] },
   },
+  Expense: {
+    fields: {
+      id: { type: 'int' }, enterpriseId: { type: 'int' }, warehouseId: INTN,
+      category: { type: 'string', default: 'other' }, description: { type: 'string', default: '' },
+      amount: FLT, spentAt: DT, createdById: INTN,
+      createdAt: DT, updatedAt: DT,
+    },
+    relations: {
+      enterprise: { kind: 'toOne', fk: 'enterpriseId', relatedModel: 'Enterprise' },
+      warehouse: { kind: 'toOne', fk: 'warehouseId', relatedModel: 'Warehouse' },
+      createdBy: { kind: 'toOne', fk: 'createdById', relatedModel: 'User' },
+    },
+  },
 }
 
 // ─── Migrations (idempotent, additive-only — deployment-guide §5.5) ─────────
@@ -745,7 +759,7 @@ export async function schemaReady(): Promise<boolean> {
   const row = await get<{ c: number }>(
     "SELECT COUNT(*) AS c FROM information_schema.tables " +
     "WHERE table_schema = DATABASE() AND table_name IN " +
-    "('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment','Customer','Sale')"
+    "('User','Enterprise','StockInRecorder','StockOutRecorder','ReturnRecorder','Attachment','Customer','Sale','Expense')"
   )
-  return Number(row?.c ?? 0) === 8
+  return Number(row?.c ?? 0) === 9
 }

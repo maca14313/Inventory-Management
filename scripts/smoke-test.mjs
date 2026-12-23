@@ -16,6 +16,10 @@
  *      no-op PUT /api/taxes/:id, a POS sale with taxes:[{taxKey:"vat"}]
  *      (per-sale VAT breakdown + summary taxBreakdown), and a 403 check for
  *      roles without taxes:edit.
+ *   5. Expenses module (migration 005): GET/POST/PUT/DELETE /api/expenses as
+ *      superadmin (plus 404/400 contracts), the purchases & expenses reports,
+ *      summary?granularity=quarter, warehouse-admin tenant scoping, and the
+ *      stock_in-mirrored role tiers (user role can create but not edit).
  *
  * Usage:
  *   node scripts/smoke-test.mjs                 # http://localhost:3000
@@ -105,9 +109,11 @@ const GET_ENDPOINTS = [
   '/api/sales',
   '/api/customers',
   '/api/taxes',
+  '/api/expenses',
   '/api/sales/reports/summary',
   '/api/sales/reports/summary?granularity=week',
   '/api/sales/reports/summary?granularity=month',
+  '/api/sales/reports/summary?granularity=quarter',
   '/api/sales/reports/profit',
   '/api/sales/reports/best-sellers',
   '/api/sales/reports/slow-movers?days=30',
@@ -117,6 +123,8 @@ const GET_ENDPOINTS = [
   '/api/sales/reports/returns',
   '/api/sales/reports/by-cashier',
   '/api/sales/reports/by-customer',
+  '/api/sales/reports/purchases',
+  '/api/sales/reports/expenses',
   '/api/sales/reports/no-such-report', // → 400 (unknown report) contract
 ]
 
@@ -337,6 +345,91 @@ async function main() {
         ok('branch admin 403 on PUT /api/taxes/:id (no taxes:edit)', res.status === 403, `status ${res.status}`)
       }
     }
+  }
+
+  // ── 5k. Expenses module — lifecycle, reports & tenant scoping ──
+  {
+    const s = sessions['superadmin']
+    const h = hdr(s.jar, s.user)
+
+    // Seeded demo expenses (8 rows from the demo seed) are visible
+    const listRes = await jarFetch(s.jar, '/api/expenses', { headers: h })
+    const list = Array.isArray(listRes.body) ? listRes.body : []
+    ok('GET /api/expenses (seeded demo rows)', listRes.status === 200 && list.length >= 8, `${list.length} rows`)
+
+    // super_admin has no enterprise of its own — resolve one from the seeded rows
+    const eid = list.length ? list[0].enterpriseId : 1
+    const wid = (list.find(x => x.warehouseId) || {}).warehouseId
+
+    // Create → PUT → GET → DELETE a throwaway expense
+    const eRes = await jarFetch(s.jar, '/api/expenses', {
+      method: 'POST', headers: h,
+      body: JSON.stringify({ category: 'utilities', description: 'SMOKE TEST — DELETE ME', amount: 123.45, spentAt: Date.now() - 2 * 86400000, enterpriseId: eid, ...(wid ? { warehouseId: wid } : {}) }),
+    })
+    ok('POST /api/expenses', eRes.status === 200 && !!eRes.body.id && eRes.body.category === 'utilities' && eRes.body.amount === 123.45, `status ${eRes.status}`)
+    const expId = eRes.body.id
+
+    const uRes = await jarFetch(s.jar, `/api/expenses/${expId}`, { method: 'PUT', headers: h, body: JSON.stringify({ amount: 200, description: 'SMOKE TEST — updated' }) })
+    ok('PUT /api/expenses/:id', uRes.status === 200 && uRes.body.amount === 200, `status ${uRes.status}`)
+    const gRes = await jarFetch(s.jar, `/api/expenses/${expId}`, { headers: h })
+    ok('GET /api/expenses/:id', gRes.status === 200 && gRes.body.description === 'SMOKE TEST — updated', `status ${gRes.status}`)
+    const nfRes = await jarFetch(s.jar, '/api/expenses/999999', { headers: h })
+    ok('GET /api/expenses/:id 404 on missing id', nfRes.status === 404, `status ${nfRes.status}`)
+
+    // Validation contracts (must all fail with 400)
+    const v1 = await jarFetch(s.jar, '/api/expenses', { method: 'POST', headers: h, body: JSON.stringify({ category: 'utilities', amount: 0, enterpriseId: eid }) })
+    ok('400 on zero expense amount', v1.status === 400, `status ${v1.status}`)
+    const v2 = await jarFetch(s.jar, '/api/expenses', { method: 'POST', headers: h, body: JSON.stringify({ category: 'definitely-not-a-category', amount: 10, enterpriseId: eid }) })
+    ok('400 on unknown expense category', v2.status === 400, `status ${v2.status}`)
+
+    // Filters: category (seeded rent expense exists)
+    const catRes = await jarFetch(s.jar, '/api/expenses?category=rent', { headers: h })
+    const catList = Array.isArray(catRes.body) ? catRes.body : []
+    ok('GET /api/expenses?category=rent (category filter)', catRes.status === 200 && catList.length > 0 && catList.every(x => x.category === 'rent'), `${catList.length} rows`)
+
+    // New reports: purchases + expenses (+ quarter granularity on summary)
+    const purRes = await jarFetch(s.jar, '/api/sales/reports/purchases', { headers: h })
+    const pur = purRes.body || {}
+    ok('report purchases (buckets + totals)',
+      purRes.status === 200 && Array.isArray(pur.buckets) && !!pur.totals && typeof pur.totals.orderCount === 'number' && typeof pur.totals.totalAmount === 'number',
+      `status ${purRes.status}, ${pur.totals ? pur.totals.orderCount : '—'} purchase order(s)`)
+    const expRep = await jarFetch(s.jar, '/api/sales/reports/expenses', { headers: h })
+    const rep = expRep.body || {}
+    ok('report expenses (buckets + byCategory + totals)',
+      expRep.status === 200 && Array.isArray(rep.buckets) && Array.isArray(rep.byCategory) && !!rep.totals && rep.totals.expenseCount >= 9,
+      `status ${expRep.status}, ${rep.totals ? rep.totals.expenseCount : '—'} expense(s)`)
+    const qRes = await jarFetch(s.jar, '/api/sales/reports/summary?granularity=quarter', { headers: h })
+    const qBody = qRes.body || {}
+    const qBuckets = Array.isArray(qBody.buckets) ? qBody.buckets : []
+    ok('summary granularity=quarter (YYYY-Qn buckets)',
+      qRes.status === 200 && qBody.granularity === 'quarter' && (qBuckets.length === 0 || qBuckets.every(b => /^\d{4}-Q[1-4]$/.test(b.bucket))),
+      `granularity=${qBody.granularity || '—'}, ${qBuckets.length} bucket(s)`)
+
+    // Tenant scoping: warehouse admin sees own-warehouse + enterprise-wide rows only
+    const wa = sessions['acme_wh1_admin']
+    if (wa) {
+      const wh = hdr(wa.jar, wa.user)
+      const waRes = await jarFetch(wa.jar, '/api/expenses', { headers: wh })
+      const waList = Array.isArray(waRes.body) ? waRes.body : []
+      const leaked = waList.filter(x => x.enterpriseId !== 1 || (x.warehouseId !== null && x.warehouseId !== 1))
+      ok('warehouse admin sees only own-warehouse/enterprise-wide expenses', waRes.status === 200 && leaked.length === 0, `${waList.length} rows`)
+    }
+
+    // Role tiers mirror stock_in: 'user' role gets expenses:view+create but NOT expenses:edit
+    const u = sessions['acme_wh1_user']
+    if (u) {
+      const uh = hdr(u.jar, u.user)
+      const createRes = await jarFetch(u.jar, '/api/expenses', { method: 'POST', headers: uh, body: JSON.stringify({ category: 'supplies', description: 'SMOKE TEST — user role row', amount: 25.5, spentAt: Date.now() }) })
+      ok('user role can create an expense (expenses:create)', createRes.status === 200 && !!createRes.body.id, `status ${createRes.status}`)
+      const editRes = await jarFetch(u.jar, `/api/expenses/${expId}`, { method: 'PUT', headers: uh, body: JSON.stringify({ amount: 1 }) })
+      ok('user role 403 on PUT /api/expenses/:id (no expenses:edit)', editRes.status === 403, `status ${editRes.status}`)
+    }
+
+    // Cleanup: delete the throwaway expense
+    const dRes = await jarFetch(s.jar, `/api/expenses/${expId}`, { method: 'DELETE', headers: h })
+    ok('DELETE /api/expenses/:id', dRes.status === 200 && dRes.body.ok === true, `status ${dRes.status}`)
+    const g2Res = await jarFetch(s.jar, `/api/expenses/${expId}`, { headers: h })
+    ok('GET /api/expenses/:id 404 after delete', g2Res.status === 404, `status ${g2Res.status}`)
   }
 
   // ── 6. Role-restriction spot-checks (mutations) ─────────────

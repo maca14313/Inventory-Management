@@ -37,8 +37,9 @@ import {
   ShoppingBag, Plus, Trash2, Search, Loader2, Printer, ChevronDown, Banknote, CreditCard,
   Landmark, Smartphone, Coins, Undo2, Ban, Receipt, Percent, TrendingUp, TrendingDown,
   Users as UsersIcon, Contact, AlertTriangle, CheckCircle2, Wallet, BarChart3, Package, PackageX,
-  ChevronRight, FileText, Pencil, LayoutGrid, List,
+  ChevronRight, FileText, Pencil, LayoutGrid, List, Truck, FileSpreadsheet,
 } from 'lucide-react'
+import { exportCsv } from '@/lib/csv'
 import {
   BarChart, Bar, LineChart, Line, XAxis, YAxis, CartesianGrid,
   Tooltip as RTooltip, ResponsiveContainer, Legend, PieChart, Pie, Cell,
@@ -1488,7 +1489,7 @@ function Kpi({ label, value, sub, tone = 'default', icon }: { label: string; val
 
 // ─── Reports view ────────────────────────────────────────────
 
-type ReportTab = 'summary' | 'profit' | 'best' | 'closing' | 'more'
+type ReportTab = 'summary' | 'profit' | 'best' | 'closing' | 'purchases' | 'expenses' | 'more'
 
 function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const { auth, users, warehouses } = d
@@ -1513,6 +1514,8 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const [returns, setReturns] = useState<any>(null)
   const [byCashier, setByCashier] = useState<any>(null)
   const [byCustomer, setByCustomer] = useState<any>(null)
+  const [purchases, setPurchases] = useState<any>(null)
+  const [expenses, setExpenses] = useState<any>(null)
   const [loading, setLoading] = useState(false)
 
   const [sPage, setSPage] = useState(1)
@@ -1536,6 +1539,8 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
     else if (tab === 'profit') fetchReport('profit', `${range}&granularity=${granularity}`, setProfit)
     else if (tab === 'best') fetchReport('best-sellers', `${range}&limit=${Number(limit) || 10}`, setBest)
     else if (tab === 'closing') fetchReport('daily-closing', `?date=${closingDate}${cashierId ? `&cashierId=${cashierId}` : ''}`, setClosing)
+    else if (tab === 'purchases') fetchReport('purchases', `${range}&granularity=${granularity}`, setPurchases)
+    else if (tab === 'expenses') fetchReport('expenses', `${range}&granularity=${granularity}`, setExpenses)
     else {
       fetchReport('slow-movers', `?days=${Number(days) || 30}`, setSlow)
       fetchReport('payments', range, setPayments)
@@ -1583,6 +1588,8 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
           <TabsTrigger value="profit" className="text-xs gap-1"><TrendingUp className="w-3.5 h-3.5" />Profit</TabsTrigger>
           <TabsTrigger value="best" className="text-xs gap-1"><TrendingDown className="w-3.5 h-3.5" />Best Sellers</TabsTrigger>
           <TabsTrigger value="closing" className="text-xs gap-1"><Banknote className="w-3.5 h-3.5" />Daily Closing</TabsTrigger>
+          <TabsTrigger value="purchases" className="text-xs gap-1"><Truck className="w-3.5 h-3.5" />Purchases</TabsTrigger>
+          <TabsTrigger value="expenses" className="text-xs gap-1"><Wallet className="w-3.5 h-3.5" />Expenses</TabsTrigger>
           <TabsTrigger value="more" className="text-xs gap-1"><ChevronDown className="w-3.5 h-3.5" />More Reports</TabsTrigger>
         </TabsList>
 
@@ -1591,7 +1598,8 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
-              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }, { value: 'quarter', label: 'Quarter' }, { value: 'year', label: 'Year' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('sales-summary', ['Period', 'Sales', 'Subtotal', 'Discount', 'Tax', 'Revenue', 'Avg Sale', 'Profit', 'Collected', 'Outstanding'], buckets.map((b: any) => [b.bucket, b.saleCount, Number(b.grossSubtotal), Number(b.discountTotal), Number(b.taxTotal), Number(b.revenue), Number(b.avgSale), Number(b.profit), Number(b.collected), Number(b.outstanding)]))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
             {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2">
@@ -1605,7 +1613,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <Kpi label="Sales count" value={num(sTotals.saleCount)} />
           </div>
           <Card>
-            <CardHeader className="pb-1"><CardTitle className="text-sm">Revenue & profit by {granularity}</CardTitle></CardHeader>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Revenue & profit by {granularity === 'quarter' ? 'quarter' : granularity === 'year' ? 'year' : granularity}</CardTitle></CardHeader>
             <CardContent className="h-64">
               {chartData.length ? (
                 <ResponsiveContainer width="100%" height="100%">
@@ -1682,7 +1690,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
-              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }, { value: 'quarter', label: 'Quarter' }, { value: 'year', label: 'Year' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
             {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
@@ -1763,6 +1771,7 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
 
         <TabsContent value="best" className="space-y-3 mt-2">
           <div className="flex flex-wrap items-end gap-2">
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('best-sellers', ['Product', 'SKU', 'Unit', 'Qty Sold', 'Returned', 'Net Qty', 'Net Revenue'], (best?.byQty || []).map((r: any) => [r.name, r.sku, r.unit, r.qtySold, r.returnedQty, r.netQty, Number(r.netRevenue)]))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
             <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
             <div><Label className="text-[10px] text-muted-foreground">Top N</Label>
@@ -1928,6 +1937,133 @@ function ReportsView({ d }: { d: ReturnType<typeof useSalesData> }) {
               <div className="px-4 pb-3"><Pager page={clSafe} totalPages={clTotalPages} onPageChange={setClPage} total={closingSales.length} /></div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="purchases" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }, { value: 'quarter', label: 'Quarter' }, { value: 'year', label: 'Year' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('purchases-report', ['Period', 'Purchase Orders', 'Total Amount'], (purchases?.buckets || []).map((b: any) => [b.bucket, b.orderCount, Number(b.totalAmount)]))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+            <Kpi label="Purchase orders" value={num(purchases?.totals?.orderCount)} />
+            <Kpi label="Total purchases" value={money(purchases?.totals?.totalAmount)} tone="bad" />
+            <Kpi label="Avg per order" value={money((purchases?.totals?.orderCount ?? 0) > 0 ? (purchases?.totals?.totalAmount ?? 0) / purchases.totals.orderCount : 0)} />
+          </div>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Purchase spend by {granularity}</CardTitle></CardHeader>
+            <CardContent className="h-56">
+              {(purchases?.buckets || []).length ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={(purchases?.buckets || []).map((b: any) => ({ bucket: String(b.bucket).length > 10 ? String(b.bucket).slice(5) : b.bucket, Spend: b.totalAmount, Orders: b.orderCount }))}>
+                    <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                    <XAxis dataKey="bucket" tick={{ fontSize: 10 }} />
+                    <YAxis tick={{ fontSize: 10 }} />
+                    <RTooltip formatter={(v: any) => money(Number(v))} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar dataKey="Spend" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : <div className="h-full flex items-center justify-center text-xs text-muted-foreground">No purchases in this period.</div>}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Period breakdown</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Period</TableHead><TableHead className="text-center">Orders</TableHead><TableHead className="text-right">Total Amount</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {(purchases?.buckets || []).slice().reverse().map((b: any) => (
+                    <TableRow key={b.bucket}>
+                      <TableCell className="font-mono text-xs">{b.bucket}</TableCell>
+                      <TableCell className="text-center text-xs">{b.orderCount}</TableCell>
+                      <TableCell className="text-right text-xs font-semibold">{money(b.totalAmount)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!(purchases?.buckets || []).length && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="expenses" className="space-y-3 mt-2">
+          <div className="flex flex-wrap items-end gap-2">
+            <div><Label className="text-[10px] text-muted-foreground">From</Label><Input type="date" value={from} onChange={e => setFrom(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">To</Label><Input type="date" value={to} onChange={e => setTo(e.target.value)} className="h-8 text-xs w-36" /></div>
+            <div><Label className="text-[10px] text-muted-foreground">Group by</Label>
+              <PaginatedCombobox items={[{ value: 'day', label: 'Day' }, { value: 'week', label: 'Week' }, { value: 'month', label: 'Month' }, { value: 'quarter', label: 'Quarter' }, { value: 'year', label: 'Year' }]} value={granularity} onChange={setGranularity} triggerClassName="w-24" modalTitle="Group By" /></div>
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('expenses-report', ['Period', 'Expenses', 'Total Amount'], (expenses?.buckets || []).map((b: any) => [b.bucket, b.expenseCount, Number(b.totalAmount)]))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
+            {loading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground mb-1.5" />}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+            <Kpi label="Expense count" value={num(expenses?.totals?.expenseCount)} />
+            <Kpi label="Total expenses" value={money(expenses?.totals?.totalAmount)} tone="bad" />
+            <Kpi label="Avg per expense" value={money((expenses?.totals?.expenseCount ?? 0) > 0 ? (expenses?.totals?.totalAmount ?? 0) / expenses.totals.expenseCount : 0)} />
+          </div>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Expenses by {granularity}</CardTitle></CardHeader>
+            <CardContent className="h-56">
+              {(expenses?.buckets || []).length ? (
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={(expenses?.buckets || []).map((b: any) => ({ bucket: String(b.bucket).length > 10 ? String(b.bucket).slice(5) : b.bucket, Spend: b.totalAmount, Count: b.expenseCount }))}>
+                    <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
+                    <XAxis dataKey="bucket" tick={{ fontSize: 10 }} />
+                    <YAxis tick={{ fontSize: 10 }} />
+                    <RTooltip formatter={(v: any) => money(Number(v))} />
+                    <Legend wrapperStyle={{ fontSize: 11 }} />
+                    <Bar dataKey="Spend" fill="#ef4444" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : <div className="h-full flex items-center justify-center text-xs text-muted-foreground">No expenses in this period.</div>}
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader className="pb-1"><CardTitle className="text-sm">Period breakdown</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>Period</TableHead><TableHead className="text-center">Expenses</TableHead><TableHead className="text-right">Total Amount</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {(expenses?.buckets || []).slice().reverse().map((b: any) => (
+                    <TableRow key={b.bucket}>
+                      <TableCell className="font-mono text-xs">{b.bucket}</TableCell>
+                      <TableCell className="text-center text-xs">{b.expenseCount}</TableCell>
+                      <TableCell className="text-right text-xs font-semibold">{money(b.totalAmount)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {!(expenses?.buckets || []).length && <TableRow><TableCell colSpan={3} className="text-center text-xs text-muted-foreground py-6">No data.</TableCell></TableRow>}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+          {(expenses?.byCategory || []).length > 0 && (
+            <Card>
+              <CardHeader className="pb-1"><CardTitle className="text-sm flex items-center gap-1.5"><Wallet className="w-4 h-4 text-rose-500" />By category</CardTitle></CardHeader>
+              <CardContent className="p-0">
+                <Table>
+                  <TableHeader><TableRow>
+                    <TableHead>Category</TableHead><TableHead className="text-center">Count</TableHead><TableHead className="text-right">Total</TableHead>
+                  </TableRow></TableHeader>
+                  <TableBody>
+                    {expenses.byCategory.map((c: any) => (
+                      <TableRow key={c.category}>
+                        <TableCell className="text-xs capitalize">{String(c.category).replace('_', ' ')}</TableCell>
+                        <TableCell className="text-center text-xs">{c.count}</TableCell>
+                        <TableCell className="text-right text-xs font-semibold">{money(c.totalAmount)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
         </TabsContent>
 
         <TabsContent value="more" className="space-y-3 mt-2">

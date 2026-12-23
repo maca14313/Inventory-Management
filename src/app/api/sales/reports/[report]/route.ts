@@ -9,8 +9,8 @@ type Params = { params: Promise<{ report: string }> }
 /**
  * GET /api/sales/reports/[report] — the sales report suite.
  *
- *  report = summary       ?from&to&granularity=day|week|month
- *  report = profit        ?from&to&granularity=day|week|month   (by product AND period)
+ *  report = summary       ?from&to&granularity=day|week|month|quarter|year
+ *  report = profit        ?from&to&granularity=day|week|month|quarter|year   (by product AND period)
  *  report = best-sellers  ?from&to&limit
  *  report = slow-movers    ?days            (also returns dead stock)
  *  report = daily-closing  ?date=YYYY-MM-DD&cashierId           (cash closing)
@@ -19,6 +19,10 @@ type Params = { params: Promise<{ report: string }> }
  *  report = returns        ?from&to                           (returns report)
  *  report = by-cashier     ?from&to                           (sales by cashier)
  *  report = by-customer    ?from&to                           (sales by customer)
+ *  report = purchases      ?from&to&granularity=day|week|month|quarter|year
+ *                                                             (purchase spend over time — type='purchase' Orders)
+ *  report = expenses       ?from&to&granularity=day|week|month|quarter|year
+ *                                                             (expenses over time + by-category roll-up)
  */
 export async function GET(req: Request, { params }: Params) {
   try {
@@ -67,6 +71,14 @@ export async function GET(req: Request, { params }: Params) {
         return NextResponse.json(await db.reports.byCashier(ctx, { from, to }))
       case 'by-customer':
         return NextResponse.json(await db.reports.byCustomer(ctx, { from, to }))
+      case 'purchases':
+        return NextResponse.json(await db.reports.purchases(ctx, {
+          from, to, granularity: q('granularity'),
+        }))
+      case 'expenses':
+        return NextResponse.json(await db.reports.expenses(ctx, {
+          from, to, granularity: q('granularity'),
+        }))
       default:
         return NextResponse.json({ error: 'Validation: unknown report "' + report + '"' }, { status: 400 })
     }

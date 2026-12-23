@@ -178,15 +178,18 @@ export async function seedDemoData(): Promise<void> {
   }
 
   // ─── Products (7 total — via db.registerItem so Lots get created) ─
+  // expiryDays: relative lot expiry for the initial Lot (negative = already
+  // expired, null = no expiry). Mirrors real stock that carries a shelf life
+  // (migration 005: Lot.expiryDate).
   const acmeProducts = [
-    { name: 'Laptop Pro 15"', sku: 'ACME-ELEC-001', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 1299.99, cost: 850, unit: 'piece', reorderLevel: 10, qty: 25, warehouseId: acmeHQWh1.id },
-    { name: 'Wireless Keyboard', sku: 'ACME-ELEC-002', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 79.99, cost: 25, unit: 'piece', reorderLevel: 50, qty: 150, warehouseId: acmeHQWh1.id },
-    { name: 'Office Desk', sku: 'ACME-FURN-001', categoryId: catMap.get(`${acme.id}-Furniture`)!, price: 449.99, cost: 200, unit: 'piece', reorderLevel: 8, qty: 5, warehouseId: acmeHQWh1.id },
-    { name: 'Network Switch 24-port', sku: 'ACME-ELEC-003', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 299.99, cost: 140, unit: 'piece', reorderLevel: 3, qty: 2, warehouseId: acmeHQWh1.id },
-    { name: 'Steel Shelving Unit', sku: 'ACME-FURN-002', categoryId: catMap.get(`${acme.id}-Furniture`)!, price: 189.99, cost: 80, unit: 'piece', reorderLevel: 5, qty: 12, warehouseId: acmeHQWh2.id },
+    { name: 'Laptop Pro 15"', sku: 'ACME-ELEC-001', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 1299.99, cost: 850, unit: 'piece', reorderLevel: 10, qty: 25, warehouseId: acmeHQWh1.id, expiryDays: 730 },
+    { name: 'Wireless Keyboard', sku: 'ACME-ELEC-002', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 79.99, cost: 25, unit: 'piece', reorderLevel: 50, qty: 150, warehouseId: acmeHQWh1.id, expiryDays: 540 },
+    { name: 'Office Desk', sku: 'ACME-FURN-001', categoryId: catMap.get(`${acme.id}-Furniture`)!, price: 449.99, cost: 200, unit: 'piece', reorderLevel: 8, qty: 5, warehouseId: acmeHQWh1.id, expiryDays: null },
+    { name: 'Network Switch 24-port', sku: 'ACME-ELEC-003', categoryId: catMap.get(`${acme.id}-Electronics`)!, price: 299.99, cost: 140, unit: 'piece', reorderLevel: 3, qty: 2, warehouseId: acmeHQWh1.id, expiryDays: 21 },
+    { name: 'Steel Shelving Unit', sku: 'ACME-FURN-002', categoryId: catMap.get(`${acme.id}-Furniture`)!, price: 189.99, cost: 80, unit: 'piece', reorderLevel: 5, qty: 12, warehouseId: acmeHQWh2.id, expiryDays: 1095 },
   ]
   const betaProducts = [
-    { name: 'Cloud License Pro', sku: 'BETA-SW-001', categoryId: catMap.get(`${beta.id}-Office Supplies`)!, price: 599.99, cost: 200, unit: 'piece', reorderLevel: 0, qty: 50, warehouseId: betaMainWh1.id },
+    { name: 'Cloud License Pro', sku: 'BETA-SW-001', categoryId: catMap.get(`${beta.id}-Office Supplies`)!, price: 599.99, cost: 200, unit: 'piece', reorderLevel: 0, qty: 50, warehouseId: betaMainWh1.id, expiryDays: 28 },
   ]
 
   for (const p of acmeProducts) {
@@ -201,6 +204,7 @@ export async function seedDemoData(): Promise<void> {
       costPerUnit: p.cost,
       supplierName: 'TechCorp Supplies (ACME)',
       notes: 'Initial stock from registration',
+      expiryDate: p.expiryDays === null ? null : Date.now() + p.expiryDays * 86400000,
     })
   }
   for (const p of betaProducts) {
@@ -215,6 +219,7 @@ export async function seedDemoData(): Promise<void> {
       costPerUnit: p.cost,
       supplierName: 'TechCorp Supplies (BETA)',
       notes: 'Initial stock from registration',
+      expiryDate: p.expiryDays === null ? null : Date.now() + p.expiryDays * 86400000,
     })
   }
   await registerItem(SUPER_CTX, {
@@ -228,6 +233,7 @@ export async function seedDemoData(): Promise<void> {
     costPerUnit: 18,
     supplierName: 'Quality Vendors (GAMM)',
     notes: 'Initial stock from registration',
+    expiryDate: Date.now() - 10 * 86400000,  // already expired — demonstrates past-expiry lots
   })
 
   // ─── Stock In Recorders (linked to real users — "from whom") ──
@@ -242,9 +248,9 @@ export async function seedDemoData(): Promise<void> {
     personName: 'Warehouse Employee', personPhone: '+1-555-0101', personEmail: 'employee@acme.com',
     personAddress: '123 Acme Way, NY', notes: 'Q4 electronics restock', status: 'submitted',
   } as any)
-  if (laptop) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: laptop.id, warehouseId: acmeHQWh1.id, quantity: 10, unit: 'piece', costPerUnit: 850, notes: 'Laptops - Grade A' })
-  if (keyboard) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: keyboard.id, warehouseId: acmeHQWh1.id, quantity: 50, unit: 'piece', costPerUnit: 25, notes: 'Keyboards - Bulk' })
-  if (switch24) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: switch24.id, warehouseId: acmeHQWh1.id, quantity: 5, unit: 'piece', costPerUnit: 140, notes: 'Switches' })
+  if (laptop) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: laptop.id, warehouseId: acmeHQWh1.id, quantity: 10, unit: 'piece', costPerUnit: 850, notes: 'Laptops - Grade A', expiryDate: Date.now() + 14 * 86400000 })
+  if (keyboard) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: keyboard.id, warehouseId: acmeHQWh1.id, quantity: 50, unit: 'piece', costPerUnit: 25, notes: 'Keyboards - Bulk', expiryDate: Date.now() + 365 * 86400000 })
+  if (switch24) await db.stockIn.addItem(SUPER_CTX, sin1.id, { productId: switch24.id, warehouseId: acmeHQWh1.id, quantity: 5, unit: 'piece', costPerUnit: 140, notes: 'Switches', expiryDate: Date.now() - 3 * 86400000 })
 
   const sin2 = await db.stockIn.create(SUPER_CTX, {
     enterpriseId: beta.id, warehouseId: betaMainWh1.id,
@@ -360,6 +366,27 @@ export async function seedDemoData(): Promise<void> {
     totalAmount: 6499.95, notes: 'Corporate client order',
   } as any)
 
+  // ─── Expenses (8 demo rows, every category, spread over the last 30 days) ──
+  // Enterprise-wide entries carry warehouseId: null; warehouse-tied ones point
+  // at the seeded Acme warehouses. spentAt = the business date (epoch ms).
+  const demoExpenses: Array<{ category: string; description: string; amount: number; daysAgo: number; warehouseId: number | null }> = [
+    { category: 'rent', description: 'Monthly warehouse rent — Acme HQ', amount: 2500, daysAgo: 25, warehouseId: null },
+    { category: 'utilities', description: 'Electricity and water — Acme HQ Main WH', amount: 480.55, daysAgo: 20, warehouseId: acmeHQWh1.id },
+    { category: 'salaries', description: 'Monthly payroll — warehouse staff', amount: 9500, daysAgo: 15, warehouseId: null },
+    { category: 'transport', description: 'Freight for Q4 electronics restock', amount: 320, daysAgo: 12, warehouseId: acmeHQWh1.id },
+    { category: 'supplies', description: 'Packaging materials and labels', amount: 145.99, daysAgo: 9, warehouseId: acmeHQWh2.id },
+    { category: 'marketing', description: 'Q4 promotional campaign', amount: 750, daysAgo: 6, warehouseId: null },
+    { category: 'maintenance', description: 'Forklift service — Acme HQ Main WH', amount: 210.40, daysAgo: 3, warehouseId: acmeHQWh1.id },
+    { category: 'tax_fees', description: 'City business license renewal', amount: 1250, daysAgo: 1, warehouseId: null },
+  ]
+  for (const x of demoExpenses) {
+    await db.expenses.create(SUPER_CTX, {
+      enterpriseId: acme.id, warehouseId: x.warehouseId,
+      category: x.category, description: x.description, amount: x.amount,
+      spentAt: daysAgo(x.daysAgo),
+    } as any)
+  }
+
   // ─── Features (5 per enterprise) ───────────────────────
   const featureNames = ['inventory_tracking', 'multi_warehouse', 'ai_assistant', 'lot_tracking', 'advanced_reports']
   for (const ent of [acme, beta, gamma]) {
@@ -375,7 +402,7 @@ export async function seedDemoData(): Promise<void> {
 
   // ─── Audit trail ───────────────────────────────────────
   await orm.auditLog.create({
-    data: { userId: superadmin.id, enterpriseId: null, action: 'seed.run', entity: 'System', entityId: null, details: 'Seed completed — 3 enterprises, 5 branches, 7 warehouses, 12 users, 7 products, 2 stock-in recorders, 2 stock-out recorders, 3 customers, 4 sales (1 with a return, 1 credit sale), 3 orders' },
+    data: { userId: superadmin.id, enterpriseId: null, action: 'seed.run', entity: 'System', entityId: null, details: 'Seed completed — 3 enterprises, 5 branches, 7 warehouses, 12 users, 7 products, 2 stock-in recorders, 2 stock-out recorders, 3 customers, 4 sales (1 with a return, 1 credit sale), 3 orders, 8 expenses' },
   })
 
   const counts = {
@@ -387,6 +414,7 @@ export async function seedDemoData(): Promise<void> {
     lots: await orm.lot.count(),
     customers: await orm.customer.count(),
     sales: await orm.sale.count(),
+    expenses: await orm.expense.count(),
   }
   console.log('[seed] complete:', JSON.stringify(counts))
 }
@@ -413,7 +441,7 @@ async function backdateSale(saleId: number, ts: number): Promise<void> {
 async function wipeDatabase(): Promise<void> {
   const tables = [
     'SaleReturn', 'SalePayment', 'SaleItem', 'SaleTax', 'Sale', 'Customer',
-    'TaxConfig',
+    'Expense', 'TaxConfig',
     'AuditLog', 'NonReturnable', 'NonReturnableRecorder', 'Return', 'ReturnRecorder',
     'StockOutItem', 'StockOutRecorder', 'StockInItem', 'StockInRecorder',
     'OrderItem', 'Order', 'Stock', 'Lot', 'AttachmentMeta', 'Attachment',

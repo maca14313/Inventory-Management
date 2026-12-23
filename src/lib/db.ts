@@ -102,6 +102,7 @@ export interface Lot {
   conditionId?: number | null
   condition?: { id: number; name: string; description: string } | null
   receivedDate: string; closedAt: string | null
+  expiryDate: number | null  // epoch ms — raw BIGINT passthrough (unlike receivedDate it stays a number; NULL = no expiry)
   createdAt: string; updatedAt: string
   status?: 'open' | 'closed'  // derived
 }
@@ -409,6 +410,7 @@ interface CreateLotParams {
   notes?: string | null
   conditionId?: number | null
   receivedDate?: Date
+  expiryDate?: number | null
 }
 
 async function createLot(tx: Tx, ctx: AuthContext, p: CreateLotParams) {
@@ -428,6 +430,7 @@ async function createLot(tx: Tx, ctx: AuthContext, p: CreateLotParams) {
       sourceRef: p.sourceRef ?? null,
       notes: p.notes ?? null,
       conditionId: p.conditionId ?? null,
+      expiryDate: p.expiryDate ?? null,
       receivedDate: p.receivedDate ?? new Date(),
       closedAt: null,
     },
@@ -696,9 +699,31 @@ async function saleScopeSql(ctx: AuthContext, alias = 'S'): Promise<{ sql: strin
   return { sql: `(${parts.join(' AND ')})`, params }
 }
 
+/** Same enterprise + accessible-warehouse scoping pattern as saleScopeSql,
+ *  adapted for tables whose warehouseId is NULLABLE (Expense): an expense
+ *  with no warehouse is enterprise-wide, so it stays visible to every role
+ *  inside the enterprise (matches db.expenses.findMany). */
+async function expenseScopeSql(ctx: AuthContext, alias = 'E'): Promise<{ sql: string; params: unknown[] }> {
+  if (ctx.role === 'super_admin') return { sql: '1=1', params: [] }
+  if (!ctx.enterpriseId) return { sql: '1=0', params: [] }
+  const parts = [`${alias}.enterpriseId = ?`]
+  const params: unknown[] = [ctx.enterpriseId]
+  const whIds = await getAccessibleWarehouseIds(ctx)
+  if (whIds.length === 0) return { sql: '1=0', params: [] }
+  parts.push(`(${alias}.warehouseId IN (${whIds.map(() => '?').join(', ')}) OR ${alias}.warehouseId IS NULL)`)
+  params.push(...whIds)
+  return { sql: `(${parts.join(' AND ')})`, params }
+}
+
+/** Time-bucket granularities accepted by the reports suite (summary, profit,
+ *  purchases, expenses). day is the default everywhere. */
+type ReportGranularity = 'day' | 'week' | 'month' | 'quarter' | 'year'
+
 /** Date-bucket SQL expression for grouping epoch-ms BIGINT timestamps. */
-function bucketExpr(alias: string, col: string, granularity: 'day' | 'week' | 'month'): string {
+function bucketExpr(alias: string, col: string, granularity: ReportGranularity): string {
   const ts = `FROM_UNIXTIME(${alias}.${col} / 1000)`
+  if (granularity === 'year') return `DATE_FORMAT(${ts}, '%Y')`
+  if (granularity === 'quarter') return `CONCAT(YEAR(${ts}), '-Q', QUARTER(${ts}))`
   if (granularity === 'month') return `DATE_FORMAT(${ts}, '%Y-%m')`
   if (granularity === 'week') return `DATE_FORMAT(${ts}, '%x-W%v')`
   return `DATE_FORMAT(${ts}, '%Y-%m-%d')`
@@ -709,6 +734,19 @@ function parseDateMs(v: unknown): number | null {
   if (v === undefined || v === null || v === '') return null
   const t = typeof v === 'number' ? v : Date.parse(String(v))
   return Number.isNaN(t) ? null : t
+}
+
+/** Loosely validate an optional lot expiry timestamp (migration 005): a
+ *  positive epoch-ms integer passes through as a number, null/undefined →
+ *  null (no expiry — fully backward compatible), anything else fails with
+ *  the shared Validation error format. */
+function parseExpiryMs(v: unknown): number | null {
+  if (v === undefined || v === null) return null
+  const n = typeof v === 'number' ? v : Number(v)
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error('Validation: expiryDate must be a positive epoch-milliseconds integer or null')
+  }
+  return n
 }
 
 // ─── Domain Objects ────────────────────────────────────────
@@ -741,6 +779,24 @@ export interface Customer {
   totalSpent?: number
   debt?: number
   lastSaleAt?: string | null
+}
+
+/** Recognized expense categories (Expense.category — migration 005). */
+export const EXPENSE_CATEGORIES = [
+  'rent', 'utilities', 'salaries', 'transport', 'supplies',
+  'maintenance', 'marketing', 'tax_fees', 'other',
+] as const
+
+export type ExpenseCategory = typeof EXPENSE_CATEGORIES[number]
+
+/** One operating-cost entry (rent, utilities, salaries, …). warehouseId is
+ *  NULL for enterprise-wide expenses; spentAt is the BUSINESS date the cost
+ *  was incurred on (expense reports bucket on it, not on createdAt). */
+export interface Expense {
+  id: number; enterpriseId: number; warehouseId: number | null
+  category: ExpenseCategory | string; description: string; amount: number
+  spentAt: string; createdById: number | null
+  createdAt: string; updatedAt: string
 }
 
 export type SaleStatus = 'completed' | 'partial' | 'unpaid' | 'voided'
@@ -1823,7 +1879,7 @@ export const db = {
     addItem: async (
       ctx: AuthContext,
       recorderId: number,
-      d: Partial<StockInItem>,
+      d: Partial<StockInItem> & { expiryDate?: number | null },
     ): Promise<StockInItem> => {
       const r = await orm.stockInRecorder.findUnique({ where: { id: recorderId } })
       if (!r) throw new Error(`Stock-in recorder #${recorderId} not found`)
@@ -1837,6 +1893,7 @@ export const db = {
       const wh = await orm.warehouse.findUnique({ where: { id: d.warehouseId } })
       if (!wh) throw new Error(`Warehouse #${d.warehouseId} not found`)
       if (!canAccessWarehouse(ctx, wh.enterpriseId, wh.branchId, wh.id)) throw new Error('FORBIDDEN')
+      const expiryDate = parseExpiryMs(d.expiryDate)
       const result = await orm.$transaction(async (tx) => {
         const item = await tx.stockInItem.create({
           data: {
@@ -1867,6 +1924,7 @@ export const db = {
           sourceRef: `${r.recorderCode}-${item.id}`,
           notes: d.notes || null,
           conditionId: d.conditionId ?? null,
+          expiryDate,
         })
         await tx.auditLog.create({
           data: {
@@ -3161,6 +3219,172 @@ export const db = {
     },
   },
 
+  // ── Expenses (operating costs — migration 005) ──────────
+  expenses: {
+    /** List expenses, newest business date first. Scoping mirrors customers
+     *  (super_admin sees all, everyone else is locked to their enterprise)
+     *  plus the sales-style warehouse restriction for branch/warehouse
+     *  admins: they see expenses tied to their accessible warehouses and
+     *  enterprise-wide (warehouseId NULL) entries. */
+    findMany: async (
+      ctx: AuthContext,
+      filters?: { from?: unknown; to?: unknown; category?: string; search?: string; limit?: number },
+    ): Promise<Expense[]> => {
+      const where: any = {}
+      const fromMs = parseDateMs(filters?.from)
+      const toMs = parseDateMs(filters?.to)
+      if (fromMs !== null || toMs !== null) {
+        where.spentAt = {
+          ...(fromMs !== null ? { gte: fromMs } : {}),
+          ...(toMs !== null ? { lte: toMs } : {}),
+        }
+      }
+      if (filters?.category) where.category = filters.category
+      if (filters?.search) {
+        where.OR = [
+          { description: { containsInsensitive: filters.search } },
+          { category: { containsInsensitive: filters.search } },
+        ]
+      }
+      if (ctx.role !== 'super_admin') {
+        if (!ctx.enterpriseId) return []
+        const scope: any = { enterpriseId: ctx.enterpriseId }
+        if (ctx.role !== 'enterprise_admin') {
+          const whIds = await getAccessibleWarehouseIds(ctx)
+          if (whIds.length === 0) return []
+          // Warehouse-scoped roles: their warehouses + enterprise-wide rows
+          scope.OR = [{ warehouseId: { in: whIds } }, { warehouseId: null }]
+        }
+        where.AND = [scope]
+      }
+      const rows = await orm.expense.findMany({
+        where,
+        orderBy: [{ spentAt: 'desc' }, { id: 'desc' }],
+        take: filters?.limit ?? 500,
+      })
+      return ser(rows) as Expense[]
+    },
+    findById: async (ctx: AuthContext, id: number): Promise<Expense | null> => {
+      const r = await orm.expense.findUnique({ where: { id } })
+      if (!r) return null
+      if (!canAccessEnterprise(ctx, r.enterpriseId)) return null
+      if (ctx.role !== 'super_admin' && ctx.role !== 'enterprise_admin' && r.warehouseId !== null) {
+        const whIds = await getAccessibleWarehouseIds(ctx)
+        if (!whIds.includes(r.warehouseId)) return null
+      }
+      return ser(r) as Expense
+    },
+    create: async (ctx: AuthContext, d: Partial<Expense>): Promise<Expense> => {
+      const eid = d.enterpriseId ?? ctx.enterpriseId
+      if (!eid) throw new Error('Validation: enterpriseId is required')
+      if (ctx.role !== 'super_admin' && eid !== ctx.enterpriseId) throw new Error('FORBIDDEN')
+      const amount = Number(d.amount)
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error('Validation: amount must be a positive number')
+      const category = d.category === undefined || d.category === null || d.category === ''
+        ? 'other'
+        : String(d.category)
+      if (!(EXPENSE_CATEGORIES as readonly string[]).includes(category)) {
+        throw new Error(`Validation: unknown expense category "${category}" (expected one of: ${EXPENSE_CATEGORIES.join(', ')})`)
+      }
+      let warehouseId: number | null = null
+      if (d.warehouseId !== undefined && d.warehouseId !== null) {
+        const wh = await orm.warehouse.findUnique({ where: { id: d.warehouseId } })
+        if (!wh) throw new Error(`Validation: warehouse #${d.warehouseId} not found`)
+        if (wh.enterpriseId !== eid) throw new Error('Validation: warehouse belongs to a different enterprise')
+        if (!canAccessWarehouse(ctx, wh.enterpriseId, wh.branchId, wh.id)) throw new Error('FORBIDDEN')
+        warehouseId = wh.id
+      } else if (ctx.warehouseId) {
+        // Warehouse-scoped creators default the entry to their own warehouse.
+        warehouseId = ctx.warehouseId
+      }
+      const spentAt = parseDateMs(d.spentAt) ?? Date.now()
+      const r = await orm.expense.create({
+        data: {
+          enterpriseId: eid,
+          warehouseId,
+          category,
+          description: d.description || '',
+          amount: round2(amount),
+          spentAt,
+          createdById: ctx.userId || null,
+        },
+      })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: eid,
+          action: 'expense.create', entity: 'Expense', entityId: r.id,
+          details: `Recorded ${category} expense of ${round2(amount)} — ${d.description || 'no description'}`,
+        },
+      })
+      return ser(r) as Expense
+    },
+    update: async (ctx: AuthContext, id: number, d: Partial<Expense>): Promise<Expense> => {
+      const existing = await orm.expense.findUnique({ where: { id } })
+      if (!existing) throw new Error('Not found')
+      if (!canAccessEnterprise(ctx, existing.enterpriseId)) throw new Error('FORBIDDEN')
+      if (ctx.role !== 'super_admin' && ctx.role !== 'enterprise_admin' && existing.warehouseId !== null) {
+        const whIds = await getAccessibleWarehouseIds(ctx)
+        if (!whIds.includes(existing.warehouseId)) throw new Error('Not found')
+      }
+      const data: Record<string, unknown> = {}
+      if (d.category !== undefined) {
+        const category = String(d.category)
+        if (!(EXPENSE_CATEGORIES as readonly string[]).includes(category)) {
+          throw new Error(`Validation: unknown expense category "${category}" (expected one of: ${EXPENSE_CATEGORIES.join(', ')})`)
+        }
+        data.category = category
+      }
+      if (d.description !== undefined) data.description = String(d.description)
+      if (d.amount !== undefined) {
+        const amount = Number(d.amount)
+        if (!Number.isFinite(amount) || amount <= 0) throw new Error('Validation: amount must be a positive number')
+        data.amount = round2(amount)
+      }
+      if (d.spentAt !== undefined) {
+        const spentAt = parseDateMs(d.spentAt)
+        if (spentAt === null) throw new Error('Validation: spentAt must be a valid date')
+        data.spentAt = spentAt
+      }
+      if (d.warehouseId !== undefined) {
+        if (d.warehouseId === null) {
+          data.warehouseId = null
+        } else {
+          const wh = await orm.warehouse.findUnique({ where: { id: d.warehouseId } })
+          if (!wh) throw new Error(`Validation: warehouse #${d.warehouseId} not found`)
+          if (wh.enterpriseId !== existing.enterpriseId) throw new Error('Validation: warehouse belongs to a different enterprise')
+          if (!canAccessWarehouse(ctx, wh.enterpriseId, wh.branchId, wh.id)) throw new Error('FORBIDDEN')
+          data.warehouseId = wh.id
+        }
+      }
+      const r = await orm.expense.update({ where: { id }, data })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: existing.enterpriseId,
+          action: 'expense.update', entity: 'Expense', entityId: id,
+          details: `Updated expense #${id}: ${Object.keys(data).join(', ') || 'no changes'}`,
+        },
+      })
+      return ser(r) as Expense
+    },
+    remove: async (ctx: AuthContext, id: number): Promise<void> => {
+      const existing = await orm.expense.findUnique({ where: { id } })
+      if (!existing) throw new Error('Not found')
+      if (!canAccessEnterprise(ctx, existing.enterpriseId)) throw new Error('FORBIDDEN')
+      if (ctx.role !== 'super_admin' && ctx.role !== 'enterprise_admin' && existing.warehouseId !== null) {
+        const whIds = await getAccessibleWarehouseIds(ctx)
+        if (!whIds.includes(existing.warehouseId)) throw new Error('Not found')
+      }
+      await orm.expense.delete({ where: { id } })
+      await orm.auditLog.create({
+        data: {
+          userId: ctx.userId, enterpriseId: existing.enterpriseId,
+          action: 'expense.delete', entity: 'Expense', entityId: id,
+          details: `Deleted ${existing.category} expense #${id} (${existing.amount})`,
+        },
+      })
+    },
+  },
+
   // ── Taxes (Ethiopian tax module — ታክስ) ───────────────
   taxes: {
     /** Ensure every ETHIOPIAN_TAXES default exists for the enterprise.
@@ -3771,7 +3995,7 @@ export const db = {
       ctx: AuthContext,
       opts: { from?: unknown; to?: unknown; granularity?: string },
     ): Promise<Record<string, unknown>> => {
-      const granularity = (['day', 'week', 'month'].includes(String(opts.granularity)) ? opts.granularity : 'day') as 'day' | 'week' | 'month'
+      const granularity = (['day', 'week', 'month', 'quarter', 'year'].includes(String(opts.granularity)) ? opts.granularity : 'day') as ReportGranularity
       const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
       const to = parseDateMs(opts.to) ?? Date.now() + 86400000
       const scope = await saleScopeSql(ctx)
@@ -3854,7 +4078,7 @@ export const db = {
       ctx: AuthContext,
       opts: { from?: unknown; to?: unknown; granularity?: string },
     ): Promise<Record<string, unknown>> => {
-      const granularity = (['day', 'week', 'month'].includes(String(opts.granularity)) ? opts.granularity : 'day') as 'day' | 'week' | 'month'
+      const granularity = (['day', 'week', 'month', 'quarter', 'year'].includes(String(opts.granularity)) ? opts.granularity : 'day') as ReportGranularity
       const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
       const to = parseDateMs(opts.to) ?? Date.now() + 86400000
       const scope = await saleScopeSql(ctx)
@@ -4312,6 +4536,95 @@ export const db = {
         })),
       }
     },
+
+    /** Purchase spend grouped by time bucket (day by default): Order rows
+     *  with type='purchase'. Role-scoped like summary — the same enterprise +
+     *  warehouse scoping fragment, aliased to the Order table. */
+    purchases: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown; granularity?: string },
+    ): Promise<Record<string, unknown>> => {
+      const granularity = (['day', 'week', 'month', 'quarter', 'year'].includes(String(opts.granularity)) ? opts.granularity : 'day') as ReportGranularity
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await saleScopeSql(ctx, 'O')
+      if (scope.sql === '1=0') return { from, to, granularity, buckets: [], totals: { orderCount: 0, totalAmount: 0 } }
+      const bucket = bucketExpr('O', 'createdAt', granularity)
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT ${bucket} AS bucket,
+          COUNT(*) AS orderCount,
+          COALESCE(SUM(O.totalAmount),0) AS totalAmount
+        FROM \`Order\` O
+        WHERE O.type = 'purchase' AND O.createdAt >= ? AND O.createdAt < ? AND ${scope.sql}
+        GROUP BY bucket ORDER BY bucket ASC`,
+        [from, to, ...scope.params],
+      )
+      const buckets = rows.map(r => ({
+        bucket: String(r.bucket),
+        orderCount: Number(r.orderCount),
+        totalAmount: round2(Number(r.totalAmount)),
+      }))
+      return {
+        from, to, granularity, buckets,
+        totals: {
+          orderCount: buckets.reduce((s, b) => s + b.orderCount, 0),
+          totalAmount: round2(buckets.reduce((s, b) => s + b.totalAmount, 0)),
+        },
+      }
+    },
+
+    /** Expenses grouped by time bucket (day by default) over the Expense
+     *  table, with a per-category roll-up. Buckets on spentAt (the business
+     *  date). Scoping follows db.expenses.findMany (expenseScopeSql). */
+    expenses: async (
+      ctx: AuthContext,
+      opts: { from?: unknown; to?: unknown; granularity?: string },
+    ): Promise<Record<string, unknown>> => {
+      const granularity = (['day', 'week', 'month', 'quarter', 'year'].includes(String(opts.granularity)) ? opts.granularity : 'day') as ReportGranularity
+      const from = parseDateMs(opts.from) ?? Date.now() - 29 * 86400000
+      const to = parseDateMs(opts.to) ?? Date.now() + 86400000
+      const scope = await expenseScopeSql(ctx, 'E')
+      if (scope.sql === '1=0') {
+        return { from, to, granularity, buckets: [], byCategory: [], totals: { expenseCount: 0, totalAmount: 0 } }
+      }
+      const bucket = bucketExpr('E', 'spentAt', granularity)
+      const rows = await dbAll<Record<string, unknown>>(
+        `SELECT ${bucket} AS bucket,
+          COUNT(*) AS expenseCount,
+          COALESCE(SUM(E.amount),0) AS totalAmount
+        FROM Expense E
+        WHERE E.spentAt >= ? AND E.spentAt < ? AND ${scope.sql}
+        GROUP BY bucket ORDER BY bucket ASC`,
+        [from, to, ...scope.params],
+      )
+      const catRows = await dbAll<Record<string, unknown>>(
+        `SELECT E.category AS category,
+          COUNT(*) AS cnt,
+          COALESCE(SUM(E.amount),0) AS totalAmount
+        FROM Expense E
+        WHERE E.spentAt >= ? AND E.spentAt < ? AND ${scope.sql}
+        GROUP BY E.category
+        ORDER BY totalAmount DESC`,
+        [from, to, ...scope.params],
+      )
+      const buckets = rows.map(r => ({
+        bucket: String(r.bucket),
+        expenseCount: Number(r.expenseCount),
+        totalAmount: round2(Number(r.totalAmount)),
+      }))
+      const byCategory = catRows.map(r => ({
+        category: String(r.category),
+        count: Number(r.cnt),
+        totalAmount: round2(Number(r.totalAmount)),
+      }))
+      return {
+        from, to, granularity, buckets, byCategory,
+        totals: {
+          expenseCount: buckets.reduce((s, b) => s + b.expenseCount, 0),
+          totalAmount: round2(byCategory.reduce((s, c) => s + c.totalAmount, 0)),
+        },
+      }
+    },
   },
 }
 
@@ -4337,6 +4650,7 @@ export async function registerItem(
     supplierName?: string | null
     notes?: string | null
     conditionId?: number | null
+    expiryDate?: number | null
   },
 ): Promise<{ product: Product; stock: Stock | null }> {
   if (ctx.role === 'warehouse_admin') throw new Error('FORBIDDEN')
@@ -4378,6 +4692,7 @@ export async function registerItem(
         sourceRef: `REGISTER-${p.id}`,
         notes: params.notes ?? null,
         conditionId: params.conditionId ?? null,
+        expiryDate: parseExpiryMs(params.expiryDate),
       })
     }
     await tx.auditLog.create({
@@ -4409,6 +4724,7 @@ interface RegisterItemInput {
   supplierName?: string | null
   notes?: string | null
   conditionId?: number | null
+  expiryDate?: number | null  // optional lot expiry (epoch ms) — NULL when absent
 }
 
 /**
@@ -4488,6 +4804,7 @@ export async function registerItems(
           sourceRef: `REGISTER-${p.id}`,
           notes: lotNotesParts.length ? lotNotesParts.join(' | ') : null,
           conditionId: item.conditionId ?? null,
+          expiryDate: parseExpiryMs(item.expiryDate),
         })
         lotsCreated++
       }

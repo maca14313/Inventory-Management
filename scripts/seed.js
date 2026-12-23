@@ -55,6 +55,7 @@ async function dropAll() {
     // Sales module first (children before parents)
     'SaleReturn', 'SalePayment', 'SaleItem', 'SaleTax', 'Sale', 'Customer',
     'TaxConfig',
+    'Expense',
     'AttachmentMeta', 'Attachment', 'Feature', 'AuditLog', 'NonReturnable',
     'NonReturnableRecorder', 'Return', 'ReturnRecorder', 'StockOutItem',
     'StockOutRecorder', 'StockInItem', 'StockInRecorder', 'OrderItem', 'Order',

@@ -1,5 +1,10 @@
 'use client'
 
+// OFFLINE-FIRST BOOTSTRAP — must be the first import: installs the fetch
+// shim (IndexedDB cache + outbox) before any component runs, so the app works
+// with zero connectivity right after the first successful visit.
+import '@/lib/offline/install'
+
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTheme } from 'next-themes'
 import { Button } from '@/components/ui/button'
@@ -29,6 +34,7 @@ import {
   Table as TableIcon, Presentation, Video, Music, Archive, Code, Files, Tags,
   ShieldCheck, KeyRound, SlidersHorizontal, UserCog, UserRound,
   ShoppingBag, Contact, BarChart3, Landmark,
+  Wallet, CalendarClock, RefreshCw, CloudOff, Cloud, Database, FileSpreadsheet, HardDriveDownload, Trash,
 } from 'lucide-react'
 import {
   BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid,
@@ -46,6 +52,10 @@ import {
 import { useAuthStore } from '@/lib/auth-store'
 import { apiFetch } from '@/lib/api'
 import { MEASUREMENTS } from '@/lib/constants'
+import { useOfflineStore, saveSimulatedPreference } from '@/lib/offline/net'
+import { flushOutbox, retryFailed, discardFailed } from '@/lib/offline/replay'
+import { wipeAll, outboxAll } from '@/lib/offline/idb'
+import { exportCsv, csvDate } from '@/lib/csv'
 import { FullModal, PaginatedCombobox } from '@/components/ims-shared'
 import SalesSection from '@/components/sales-views'
 
@@ -84,7 +94,8 @@ interface StockItem { id: number; productId: number; warehouseId: number; quanti
 interface Order { id: number; enterpriseId: number; type: 'purchase' | 'sales'; supplierId: number | null; warehouseId: number | null; status: string; totalAmount: number; notes: string; createdBy: number | null }
 interface AuditEntry { id: number; userId: number | null; enterpriseId: number | null; action: string; entity: string; entityId: number | null; details: string; createdAt: string }
 interface Feature { id: number; enterpriseId: number; feature: string; enabled: boolean }
-interface Lot { id: number; lotNumber: string; productId: number; warehouseId: number; quantity: number; remainingQty: number; unit: string; costPerUnit: number; supplierName: string | null; source: string; sourceRef: string | null; notes: string | null; receivedDate: string; closedAt: string | null; status: string; createdAt: string; conditionId?: number | null; condition?: { id: number; name: string; description: string } | null }
+interface Lot { id: number; lotNumber: string; productId: number; warehouseId: number; quantity: number; remainingQty: number; unit: string; costPerUnit: number; supplierName: string | null; source: string; sourceRef: string | null; notes: string | null; receivedDate: string; closedAt: string | null; status: string; createdAt: string; conditionId?: number | null; condition?: { id: number; name: string; description: string } | null; expiryDate?: number | null }
+interface Expense { id: number; enterpriseId: number; warehouseId: number | null; category: string; description: string; amount: number; spentAt: string; createdById: number | null; createdAt: string; updatedAt: string }
 interface StockInItem { id: number; recorderId: number; productId: number; warehouseId: number; quantity: number; unit: string; costPerUnit: number; notes: string; createdAt: string; conditionId?: number | null; condition?: { id: number; name: string; description: string } | null }
 interface StockInRecorder { id: number; enterpriseId: number; warehouseId: number; recorderCode: string; personName: string; personPhone: string; personEmail: string; personAddress: string; personUserId?: number | null; personUser?: { id: number; username: string; fullName: string; role: string } | null; notes: string; status: string; items: StockInItem[]; createdAt: string }
 interface StockOutItem { id: number; recorderId: number; productId: number; warehouseId: number; quantity: number; unit: string; isReturnable: boolean; returnDeadline: string | null; notes: string; createdAt?: string; updatedAt?: string; conditionId?: number | null; condition?: { id: number; name: string; description: string } | null }
@@ -628,6 +639,22 @@ export default function IMSApp() {
 
   // Lots dialog state (Change 2)
   const [lotsData, setLotsData] = useState<Lot[]>([])
+  // Global batches page state (all lots, expiry tracking) + expenses
+  const [allLots, setAllLots] = useState<Lot[]>([])
+  const [expensesData, setExpensesData] = useState<Expense[]>([])
+  const [batchesSearch, setBatchesSearch] = useState('')
+  const [batchesFilter, setBatchesFilter] = useState<'' | 'expired' | 'expiring' | 'open' | 'closed'>('')
+  const [batchesWarehouseFilter, setBatchesWarehouseFilter] = useState<number | ''>('')
+  const [batchesPage, setBatchesPage] = useState(1)
+  const BATCHES_PER_PAGE = 12
+  const [expenseSearch, setExpenseSearch] = useState('')
+  const [expenseCategoryFilter, setExpenseCategoryFilter] = useState('')
+  const [expenseFrom, setExpenseFrom] = useState('')
+  const [expenseTo, setExpenseTo] = useState('')
+  const [expenseDlg, setExpenseDlg] = useState<{ open: boolean; edit: Expense | null; category: string; description: string; amount: string; spentAt: string; warehouseId: number | ''; enterpriseId: number | ''; submitting: boolean }>({ open: false, edit: null, category: 'other', description: '', amount: '', spentAt: '', warehouseId: '', enterpriseId: '', submitting: false })
+  const [syncQueue, setSyncQueue] = useState<Array<{ id: number; method: string; path: string; status: string; lastError?: string; ts: number }>>([])
+  const [syncStorage, setSyncStorage] = useState<{ usage: number; quota: number } | null>(null)
+  const offline = useOfflineStore()
   const [lotsDialog, setLotsDialog] = useState<{ open: boolean; productId: number; warehouseId: number; productName: string }>({ open: false, productId: 0, warehouseId: 0, productName: '' })
   const [lotsPage, setLotsPage] = useState(1)
   const [lotsSearch, setLotsSearch] = useState('')
@@ -648,7 +675,7 @@ export default function IMSApp() {
   }, [lotsData, lotsSearch, lotsOnlyOpen])
 
   // Products Tab 2: multi-item register rows
-  const [registerRows, setRegisterRows] = useState<{ name: string; sku: string; categoryId: number | null; conditionId: number | null; unit: string; price: number; cost: number; reorderLevel: number; quantity: number; costPerUnit: number; supplierName: string; notes: string }[]>([])
+  const [registerRows, setRegisterRows] = useState<{ name: string; sku: string; categoryId: number | null; conditionId: number | null; unit: string; price: number; cost: number; reorderLevel: number; quantity: number; costPerUnit: number; supplierName: string; notes: string; expiry: string }[]>([])
   const [registerWarehouseId, setRegisterWarehouseId] = useState<number | null>(null)
   const [registerSubmitting, setRegisterSubmitting] = useState(false)
   // Top-level supplier/person info for the whole registration batch (mirrors Stock In/Out recorder header)
@@ -909,8 +936,8 @@ export default function IMSApp() {
   // ─── Stock In state (mirrors Stock Out, emerald theme) ─────────────
   const [stockInSearch, setStockInSearch] = useState('')
   const [stockSearch, setStockSearch] = useState('')
-  const [stockInPickInputs, setStockInPickInputs] = useState<Record<string, { productId: number; qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }>>({})
-  const [stockInTableRowInputs, setStockInTableRowInputs] = useState<Record<string, { qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }>>({})
+  const [stockInPickInputs, setStockInPickInputs] = useState<Record<string, { productId: number; qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }>>({})
+  const [stockInTableRowInputs, setStockInTableRowInputs] = useState<Record<string, { qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }>>({})
   const [stockInItemPage, setStockInItemPage] = useState(1)
   const [stockInProductPage, setStockInProductPage] = useState(1)
   const STOCK_IN_ITEMS_PER_PAGE = 10
@@ -924,9 +951,9 @@ export default function IMSApp() {
   const [stockInFilterWarehouse, setStockInFilterWarehouse] = useState<number | ''>('')
   const [stockInFilterCondition, setStockInFilterCondition] = useState<number | ''>('')
   const [stockInFilterSearch, setStockInFilterSearch] = useState('')
-  const [pendingStockInItems, setPendingStockInItems] = useState<Record<number, { tempId: number; productId: number; warehouseId: number; quantity: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }[]>>({})
+  const [pendingStockInItems, setPendingStockInItems] = useState<Record<number, { tempId: number; productId: number; warehouseId: number; quantity: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }[]>>({})
   const getPendingInItems = (recorderId: number) => pendingStockInItems[recorderId] || []
-  const addPendingInItem = (recorderId: number, item: { productId: number; warehouseId: number; quantity: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }) => {
+  const addPendingInItem = (recorderId: number, item: { productId: number; warehouseId: number; quantity: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }) => {
     setPendingStockInItems(prev => {
       const existing = (prev[recorderId] || [])
       const dupIdx = existing.findIndex(i => i.productId === item.productId && i.unit === item.unit && i.warehouseId === item.warehouseId)
@@ -958,7 +985,7 @@ export default function IMSApp() {
         try {
           await apiFetch(`/stock-in/${recorderId}/item`, {
             method: 'POST',
-            body: JSON.stringify({ productId: item.productId, warehouseId: item.warehouseId, quantity: item.quantity, unit: item.unit, costPerUnit: item.costPerUnit, notes: item.notes || '', conditionId: item.conditionId ?? null, enterpriseId })
+            body: JSON.stringify({ productId: item.productId, warehouseId: item.warehouseId, quantity: item.quantity, unit: item.unit, costPerUnit: item.costPerUnit, notes: item.notes || '', conditionId: item.conditionId ?? null, expiryDate: item.expiry ? new Date(item.expiry + 'T23:59:59.999').getTime() : null, enterpriseId })
           })
           submittedCount++
         } catch (e: any) {
@@ -976,9 +1003,9 @@ export default function IMSApp() {
     } catch (e: any) { toast({ title: e.message, variant: 'destructive' }); await loadData(false) }
     setSubmittingRecorder(null)
   }
-  const getInRowInput = (productId: number) => stockInTableRowInputs[String(productId)] || { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }
-  const updateInRowInput = (productId: number, updates: Partial<{ qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }>) => {
-    setStockInTableRowInputs(prev => ({ ...prev, [String(productId)]: { ...((prev[String(productId)]) || { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }), ...updates } }))
+  const getInRowInput = (productId: number) => stockInTableRowInputs[String(productId)] || { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null, expiry: '' }
+  const updateInRowInput = (productId: number, updates: Partial<{ qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }>) => {
+    setStockInTableRowInputs(prev => ({ ...prev, [String(productId)]: { ...((prev[String(productId)]) || { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null, expiry: '' }), ...updates } }))
   }
 
   // ─── Lots dialog (Change 2) ─────────────────────────────────────────
@@ -1384,11 +1411,11 @@ export default function IMSApp() {
       const fObj = (url: string, fallback: any = null) => fetch(`${BASE}/api${url}`, { headers: h }).then(async r => { if (!r.ok) { if (r.status !== 403) { const err = await r.json().catch(() => ({})); console.error(`API ${url} error:`, err) } return fallback } return r.json() }).catch((e) => { console.error(`API ${url} fetch error:`, e); return fallback })
       const defaultStats: DashboardStats = { enterpriseCount: 0, branchCount: 0, warehouseCount: 0, userCount: 0, productCount: 0, orderCount: 0, pendingOrderCount: 0, totalStockValue: 0, lowStockProducts: [], totalLots: 0, openLots: 0, stockInCount: 0, stockOutCount: 0 }
       const defaultAnalytics: AnalyticsData = { stockByWarehouse: [], stockByCategory: [], topProducts: [], recentActivity: [] }
-      const [s, e, b, w, u, c, cond, sup, p, st, o, a, feat, so, si, an, att] = await Promise.all([
+      const [s, e, b, w, u, c, cond, sup, p, st, o, a, feat, so, si, an, att, lots, exp] = await Promise.all([
         fObj('/dashboard', defaultStats), fArr('/enterprises'), fArr('/branches'), fArr('/warehouses'), fArr('/users'),
         fArr('/categories'), fArr('/conditions'), fArr('/suppliers'), fArr('/products'), fArr('/stock'), fArr('/orders'),
         fArr('/audit'), fArr('/features'), fArr('/stock-out'), fArr('/stock-in'), fObj('/analytics', defaultAnalytics),
-        fArr('/attachments'),
+        fArr('/attachments'), fArr('/lots'), fArr('/expenses'),
       ])
       // Ensure stats is always a proper object with all required fields
       const safeStats: DashboardStats = s && typeof s === 'object' && !Array.isArray(s) ? { ...defaultStats, ...s } : defaultStats
@@ -1398,6 +1425,8 @@ export default function IMSApp() {
       setStockData(Array.isArray(st) ? st : []); setOrders(Array.isArray(o) ? o : []); setAuditData(Array.isArray(a) ? a : []); setFeatures(Array.isArray(feat) ? feat : [])
       setStockOutData(Array.isArray(so) ? so : []); setStockInData(Array.isArray(si) ? si : []); setAnalyticsData(safeAnalytics)
       setAttachmentsData(Array.isArray(att) ? att : [])
+      setAllLots(Array.isArray(lots) ? lots : [])
+      setExpensesData(Array.isArray(exp) ? exp : [])
       // Fetch attachment tabs data (meta-keys + category counts) in parallel
       Promise.all([
         fetch(`${BASE}/api/attachments/meta-keys`, { headers: auth.getAuthHeaders() }).then(r => r.ok ? r.json() : { keys: [] }).catch(() => ({ keys: [] })),
@@ -1412,6 +1441,33 @@ export default function IMSApp() {
 
   useEffect(() => { setMounted(true) }, [])
   useEffect(() => { if (auth.isLoggedIn) loadData(true) }, [auth.isLoggedIn, auth.userId])
+  // Locale + theme persistence ("automatic browser data saving")
+  useEffect(() => {
+    const saved = typeof window !== 'undefined' ? window.localStorage.getItem('ims-locale') : null
+    if (saved && locales.some(l => l.code === saved)) setLocale(saved as Locale)
+  }, [])
+  useEffect(() => { if (typeof window !== 'undefined') window.localStorage.setItem('ims-locale', locale) }, [locale])
+  // Re-sync event: the replay engine finished flushing the outbox + refreshed
+  // the cache — reload every list from the fresh mirror.
+  useEffect(() => {
+    const onResync = () => { loadData(false).catch(() => {}) }
+    window.addEventListener('ims:resync', onResync)
+    return () => window.removeEventListener('ims:resync', onResync)
+  }, [loadData])
+  // Sync Center: load the outbox listing + storage estimate when opened
+  useEffect(() => {
+    if (!auth.isLoggedIn || page !== 'sync') return
+    let cancelled = false
+    ;(async () => {
+      const items = await outboxAll(auth.userId || undefined)
+      if (!cancelled) setSyncQueue(items.map(i => ({ id: i.id!, method: i.method, path: i.path, status: i.status, lastError: i.lastError, ts: i.ts })))
+      try {
+        const est = await navigator.storage?.estimate?.()
+        if (est && !cancelled) setSyncStorage({ usage: est.usage || 0, quota: est.quota || 0 })
+      } catch { /* storage estimate unavailable */ }
+    })()
+    return () => { cancelled = true }
+  }, [auth.isLoggedIn, auth.userId, page, offline.pending, offline.failed, offline.lastSyncAt])
 
   // ─── Permission Manager: fetch own permissions + subordinates when the page opens ────
   useEffect(() => {
@@ -1499,8 +1555,11 @@ export default function IMSApp() {
     { key: 'features', label: 'Features', icon: 'ToggleLeft', href: '/features', permission: 'enterprises:set_features' as Permission },
     { key: 'sales', label: 'Sales', icon: 'ShoppingBag', href: '/sales', permission: 'sales:view' as Permission },
     { key: 'customers', label: 'Customers', icon: 'Contact', href: '/customers', permission: 'customers:view' as Permission },
+    { key: 'expenses', label: 'Expenses', icon: 'Wallet', href: '/expenses', permission: 'expenses:view' as Permission },
+    { key: 'batches', label: 'Batches', icon: 'Layers', href: '/batches', permission: 'lots:view' as Permission },
     { key: 'taxes', label: 'Tax Center', icon: 'Landmark', href: '/taxes', permission: 'taxes:view' as Permission },
     { key: 'reports', label: 'Reports', icon: 'BarChart3', href: '/reports', permission: 'reports:view' as Permission },
+    { key: 'sync', label: 'Sync Center', icon: 'RefreshCw', href: '/sync', permission: undefined as unknown as Permission },
   ]).filter((v, i, a) => a.findIndex(x => x.key === v.key) === i)
 
   // ─── LOGIN ──────────────────────────────────────────────
@@ -1653,6 +1712,30 @@ export default function IMSApp() {
               <div className="flex items-center gap-3"><span className="text-muted-foreground">Current: <span className="text-red-600 dark:text-red-400 font-bold">{p.totalQty}</span></span><span className="text-muted-foreground">Reorder: {p.reorderLevel}</span></div>
             </div>))}</div></CardContent></Card>
         )}
+        {(() => { // Expiry notifications — expired batches + batches expiring within 30 days
+          const now = Date.now()
+          const in30 = now + 30 * 86400000
+          const withProd = allLots.filter(l => l.remainingQty > 0).map(l => ({ lot: l, prod: products.find(p => p.id === l.productId) }))
+          const expired = withProd.filter(x => x.lot.expiryDate && x.lot.expiryDate <= now)
+          const expiring = withProd.filter(x => x.lot.expiryDate && x.lot.expiryDate > now && x.lot.expiryDate <= in30)
+          if (expired.length === 0 && expiring.length === 0) return null
+          return (
+            <Card className="border-orange-200 dark:border-orange-500/20 shadow-sm"><CardHeader className="pb-2">
+              <CardTitle className="text-orange-500 flex items-center gap-2 text-sm"><CalendarClock className="w-4 h-4" /> Expiry Notifications</CardTitle></CardHeader>
+              <CardContent><div className="space-y-2">
+                {expired.map(x => (
+                  <div key={x.lot.id} className="flex flex-col sm:flex-row sm:items-center justify-between text-sm bg-red-50 dark:bg-red-500/10 rounded-lg px-3 py-2 gap-1">
+                    <span className="font-medium">{x.prod?.name || `Item #${x.lot.productId}`} <span className="text-muted-foreground font-normal font-mono text-xs">({x.lot.lotNumber})</span></span>
+                    <div className="flex items-center gap-3"><Badge className="bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400 border-0 text-[10px]">Expired</Badge><span className="text-muted-foreground text-xs">{new Date(x.lot.expiryDate!).toLocaleDateString()} · {x.lot.remainingQty} left</span></div>
+                  </div>))}
+                {expiring.map(x => (
+                  <div key={x.lot.id} className="flex flex-col sm:flex-row sm:items-center justify-between text-sm bg-amber-50 dark:bg-amber-500/10 rounded-lg px-3 py-2 gap-1">
+                    <span className="font-medium">{x.prod?.name || `Item #${x.lot.productId}`} <span className="text-muted-foreground font-normal font-mono text-xs">({x.lot.lotNumber})</span></span>
+                    <div className="flex items-center gap-3"><Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[10px]">Expiring soon</Badge><span className="text-muted-foreground text-xs">{new Date(x.lot.expiryDate!).toLocaleDateString()} · {x.lot.remainingQty} left</span></div>
+                  </div>))}
+              </div></CardContent></Card>
+          )
+        })()}
         {analyticsData && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <Card className="shadow-sm"><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2"><BarChart className="w-4 h-4 text-emerald-500" /> Stock by Warehouse</CardTitle></CardHeader>
@@ -1917,7 +2000,8 @@ export default function IMSApp() {
     if (page === 'products' && hasPermission(role!, 'products:view')) return (
       <div className="space-y-5">
         <div className="flex items-center justify-between flex-wrap gap-2"><div><h1 className="text-2xl font-bold">{t(locale, 'navProducts')}</h1>
-          <p className="text-xs text-muted-foreground mt-1">New products are registered via the <span className="font-semibold text-emerald-600 dark:text-emerald-400">New Products</span> tab below — a multi-item recorder under one supplier/person name.</p></div></div>
+          <p className="text-xs text-muted-foreground mt-1">New products are registered via the <span className="font-semibold text-emerald-600 dark:text-emerald-400">New Products</span> tab below — a multi-item recorder under one supplier/person name.</p></div>
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('products', ['Name', 'SKU', 'Category', 'Unit', 'Price', 'Cost', 'Reorder Level', 'Total Qty', 'Active'], filteredProducts.map(p => [p.name, p.sku, categories.find(c => c.id === p.categoryId)?.name || '—', p.unit, Number(p.price), Number(p.cost), p.reorderLevel, stockData.filter(s => s.productId === p.id).reduce((sum, s) => sum + s.quantity, 0), p.isActive ? 'Yes' : 'No']))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button></div>
         <Tabs defaultValue="list">
           <TabsList>
             <TabsTrigger value="list">List</TabsTrigger>
@@ -2074,6 +2158,7 @@ export default function IMSApp() {
                         <Input type="number" step="0.01" value={row.cost || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], cost: parseFloat(e.target.value) || 0 }; setRegisterRows(n) }} placeholder="Cost" className="h-8 text-xs rounded-md text-right" />
                         <Input type="number" value={row.reorderLevel || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], reorderLevel: parseInt(e.target.value) || 0 }; setRegisterRows(n) }} placeholder="Reorder" className="h-8 text-xs rounded-md text-right" />
                       </div>
+                      <Input type="date" value={row.expiry} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], expiry: e.target.value }; setRegisterRows(n) }} className="h-8 text-xs rounded-md" title="Batch expiry date (optional)" />
                     </CardContent></Card>))}
                 </div>
                 <div className="hidden sm:block rounded-md border"><Table>
@@ -2087,10 +2172,11 @@ export default function IMSApp() {
                     <TableHead className="h-7 text-[10px] text-right">Cost</TableHead>
                     <TableHead className="h-7 text-[10px] text-right">Reorder</TableHead>
                     <TableHead className="h-7 text-[10px] text-right">Init Qty</TableHead>
+                    <TableHead className="h-7 text-[10px]">Expiry</TableHead>
                     <TableHead className="h-7 w-10"></TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
-                    {registerRows.length === 0 && <TableRow><TableCell colSpan={10} className="text-center text-xs text-muted-foreground py-4">No rows. Click "Add Row" to begin.</TableCell></TableRow>}
+                    {registerRows.length === 0 && <TableRow><TableCell colSpan={11} className="text-center text-xs text-muted-foreground py-4">No rows. Click "Add Row" to begin.</TableCell></TableRow>}
                     {registerRows.map((row, idx) => (
                       <TableRow key={idx}>
                         <TableCell className="py-1"><Input value={row.name} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], name: e.target.value }; setRegisterRows(n) }} placeholder="Product name" className="h-7 text-[11px] rounded-md" /></TableCell>
@@ -2114,19 +2200,20 @@ export default function IMSApp() {
                         <TableCell className="py-1"><Input type="number" step="0.01" value={row.cost || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], cost: parseFloat(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
                         <TableCell className="py-1"><Input type="number" value={row.reorderLevel || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], reorderLevel: parseInt(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
                         <TableCell className="py-1"><Input type="number" min="0" value={row.quantity || ''} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], quantity: parseInt(e.target.value) || 0 }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md text-right" /></TableCell>
+                        <TableCell className="py-1"><Input type="date" value={row.expiry} onChange={e => { const n = [...registerRows]; n[idx] = { ...n[idx], expiry: e.target.value }; setRegisterRows(n) }} className="h-7 text-[11px] rounded-md" title="Batch expiry date (optional)" /></TableCell>
                         <TableCell className="py-1 text-right"><Button size="sm" variant="ghost" onClick={() => setRegisterRows(registerRows.filter((_, i) => i !== idx))} className="text-red-500 h-6 w-6 p-0"><Trash2 className="w-3 h-3" /></Button></TableCell>
                       </TableRow>))}
                   </TableBody>
                 </Table></div>
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <Button size="sm" variant="outline" onClick={() => setRegisterRows([...registerRows, { name: '', sku: '', categoryId: null, conditionId: null, unit: 'piece', price: 0, cost: 0, reorderLevel: 0, quantity: 0, costPerUnit: 0, supplierName: '', notes: '' }])} className="text-emerald-600 border-emerald-200 hover:bg-emerald-50"><Plus className="w-3.5 h-3.5 mr-1.5" />Add Row</Button>
+                  <Button size="sm" variant="outline" onClick={() => setRegisterRows([...registerRows, { name: '', sku: '', categoryId: null, conditionId: null, unit: 'piece', price: 0, cost: 0, reorderLevel: 0, quantity: 0, costPerUnit: 0, supplierName: '', notes: '', expiry: '' }])} className="text-emerald-600 border-emerald-200 hover:bg-emerald-50"><Plus className="w-3.5 h-3.5 mr-1.5" />Add Row</Button>
                   <Button size="sm" disabled={registerSubmitting || !registerWarehouseId || registerRows.filter(r => r.name && r.sku).length === 0} onClick={async () => {
                     if (!registerWarehouseId) { toast({ title: 'Select a warehouse', variant: 'destructive' }); return }
                     const valid = registerRows.filter(r => r.name && r.sku)
                     if (valid.length === 0) { toast({ title: 'Add at least one row with name+SKU', variant: 'destructive' }); return }
                     setRegisterSubmitting(true)
                     try {
-                      const res = await apiFetch<{ products: any[]; lotsCreated: number }>('/products/register', { method: 'POST', body: JSON.stringify({ warehouseId: registerWarehouseId, items: valid.map(r => ({ name: r.name.trim(), sku: r.sku.trim(), categoryId: r.categoryId || null, conditionId: r.conditionId || null, price: r.price, cost: r.cost, unit: r.unit, reorderLevel: r.reorderLevel, quantity: r.quantity, costPerUnit: r.cost, notes: r.notes || null })), supplierInfo: { personName: registerSupplier.personName.trim() || null, personPhone: registerSupplier.personPhone.trim() || null, personEmail: registerSupplier.personEmail.trim() || null, personAddress: registerSupplier.personAddress.trim() || null, notes: registerSupplier.notes.trim() || null } }) })
+                      const res = await apiFetch<{ products: any[]; lotsCreated: number }>('/products/register', { method: 'POST', body: JSON.stringify({ warehouseId: registerWarehouseId, items: valid.map(r => ({ name: r.name.trim(), sku: r.sku.trim(), categoryId: r.categoryId || null, conditionId: r.conditionId || null, price: r.price, cost: r.cost, unit: r.unit, reorderLevel: r.reorderLevel, quantity: r.quantity, costPerUnit: r.cost, notes: r.notes || null, expiryDate: r.expiry ? new Date(r.expiry + 'T23:59:59.999').getTime() : null })), supplierInfo: { personName: registerSupplier.personName.trim() || null, personPhone: registerSupplier.personPhone.trim() || null, personEmail: registerSupplier.personEmail.trim() || null, personAddress: registerSupplier.personAddress.trim() || null, notes: registerSupplier.notes.trim() || null } }) })
                       toast({ title: `Registered ${res.products?.length || valid.length} product(s)${res.lotsCreated ? `, ${res.lotsCreated} lot(s) created` : ''}` })
                       setRegisterRows([]); setRegisterSupplier({ personName: '', personPhone: '', personEmail: '', personAddress: '', notes: '' })
                       await loadData()
@@ -2146,6 +2233,7 @@ export default function IMSApp() {
       <div className="space-y-5">
         <div className="flex items-center justify-between flex-wrap gap-2"><div><h1 className="text-2xl font-bold">{t(locale, 'navStock')}</h1>
           <p className="text-xs text-muted-foreground mt-1">View current stock levels and lots per product. To receive new inventory, open the <span className="font-semibold text-emerald-600 dark:text-emerald-400">Stock In</span> page in the sidebar.</p></div>
+          <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('stock-levels', ['Product', 'SKU', 'Warehouse', 'Quantity', 'Reorder Level', 'Low?'], filteredStock.map(s => { const prod = products.find(p => p.id === s.productId); return [prod?.name || `#${s.productId}`, prod?.sku || '', warehouses.find(w => w.id === s.warehouseId)?.name || `#${s.warehouseId}`, s.quantity, prod?.reorderLevel ?? '', prod ? (s.quantity <= prod.reorderLevel ? 'LOW' : '') : ''] }))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
         </div>
         <FilterPanel
           activeCount={(stockSearch ? 1 : 0) + (stockWarehouseFilter !== '' ? 1 : 0) + (stockLowOnly ? 1 : 0) + (stockCategoryFilter !== '' ? 1 : 0)}
@@ -2235,7 +2323,10 @@ export default function IMSApp() {
     if (page === 'orders' && hasPermission(role!, 'orders:view')) return (
       <div className="space-y-5">
         <div className="flex items-center justify-between"><h1 className="text-2xl font-bold">{t(locale, 'navOrders')}</h1>
-          {hasPermission(role!, 'orders:create') && <Button onClick={() => openCreate('order')} className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm"><Plus className="w-4 h-4 mr-1.5" />{t(locale, 'newOrder')}</Button>}</div>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('orders', ['ID', 'Type', 'Status', 'Warehouse', 'Total Amount', 'Notes'], filteredOrders.map(o => [o.id, o.type, o.status, warehouses.find(w => w.id === o.warehouseId)?.name || '—', Number(o.totalAmount), o.notes || '']))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
+            {hasPermission(role!, 'orders:create') && <Button onClick={() => openCreate('order')} className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-sm"><Plus className="w-4 h-4 mr-1.5" />{t(locale, 'newOrder')}</Button>}
+          </div></div>
         <FilterPanel
           activeCount={(orderSearch ? 1 : 0) + (orderStatusFilter ? 1 : 0) + (orderTypeFilter ? 1 : 0) + (orderWarehouseFilter !== '' ? 1 : 0) + (orderAttSearch ? 1 : 0)}
           onClear={() => { setOrderSearch(''); setOrderStatusFilter(''); setOrderTypeFilter(''); setOrderWarehouseFilter(''); setOrderAttSearch('') }}
@@ -2716,7 +2807,7 @@ export default function IMSApp() {
                     {/* ── Pick Mode ── */}
                     {stockInMode === 'pic' ? (
                       (() => {
-                        const sel = (stockInPickInputs['_selected'] || { productId: 0, qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }) as { productId: number; qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null }
+                        const sel = (stockInPickInputs['_selected'] || { productId: 0, qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null, expiry: '' }) as { productId: number; qty: number; unit: string; costPerUnit: number; notes: string; conditionId: number | null; expiry: string }
                         const pickItems = products.filter(p => !stockInSearch || p.name.toLowerCase().includes(stockInSearch.toLowerCase()) || p.sku.toLowerCase().includes(stockInSearch.toLowerCase())).sort((a, b) => a.name.localeCompare(b.name)).map(p => ({ value: String(p.id), label: p.name, sublabel: p.sku }))
                         return (<div className="space-y-1.5">
                           <div className="relative"><Search className="w-3 h-3 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input placeholder="Filter products..." value={stockInSearch} onChange={e => setStockInSearch(e.target.value)} className="h-6 text-[11px] pl-7" /></div>
@@ -2725,7 +2816,7 @@ export default function IMSApp() {
                             <PaginatedCombobox
                               items={pickItems}
                               value={sel.productId ? String(sel.productId) : ''}
-                              onChange={v => { setStockInPickInputs(prev => ({ ...prev, _selected: { productId: parseInt(v), qty: prev['_selected']?.qty || 1, unit: prev['_selected']?.unit || 'pcs', costPerUnit: prev['_selected']?.costPerUnit || 0, notes: prev['_selected']?.notes || '', conditionId: prev['_selected']?.conditionId ?? null } })) }}
+                              onChange={v => { setStockInPickInputs(prev => ({ ...prev, _selected: { productId: parseInt(v), qty: prev['_selected']?.qty || 1, unit: prev['_selected']?.unit || 'pcs', costPerUnit: prev['_selected']?.costPerUnit || 0, notes: prev['_selected']?.notes || '', conditionId: prev['_selected']?.conditionId ?? null, expiry: prev['_selected']?.expiry || '' } })) }}
                               placeholder="Select product..."
                               perPage={20}
                               contentClassName="w-64"
@@ -2737,17 +2828,18 @@ export default function IMSApp() {
                               <Input type="number" step="0.01" min={0} value={sel.costPerUnit || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], costPerUnit: parseFloat(e.target.value) || 0 } as any }))} placeholder="Cost/U" className="h-7 text-[11px] text-right" />
                             </div>
                             <PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={sel.conditionId ? String(sel.conditionId) : ''} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], conditionId: parseInt(v) } as any }))} placeholder="Condition —" compact contentClassName="w-56" />
-                            <Button size="sm" disabled={addingItem || !sel.productId} className="h-7 text-[11px] bg-emerald-600 text-white w-full" onClick={() => { if (!sel.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }; if (!sel.qty || sel.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: sel.productId, warehouseId: r.warehouseId, quantity: sel.qty, unit: sel.unit || 'pcs', costPerUnit: sel.costPerUnit || 0, notes: '', conditionId: sel.conditionId ?? null }); setStockInPickInputs(prev => { const n = { ...prev }; delete n['_selected']; return n }) }}>{addingItem ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Plus className="w-3 h-3 mr-1" />}Add to receipt</Button>
+                            <Input type="date" value={sel.expiry || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], expiry: e.target.value } as any }))} title="Batch expiry (optional)" className="h-7 text-[11px]" />
+                            <Button size="sm" disabled={addingItem || !sel.productId} className="h-7 text-[11px] bg-emerald-600 text-white w-full" onClick={() => { if (!sel.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }; if (!sel.qty || sel.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: sel.productId, warehouseId: r.warehouseId, quantity: sel.qty, unit: sel.unit || 'pcs', costPerUnit: sel.costPerUnit || 0, notes: '', conditionId: sel.conditionId ?? null, expiry: sel.expiry || '' }); setStockInPickInputs(prev => { const n = { ...prev }; delete n['_selected']; return n }) }}>{addingItem ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Plus className="w-3 h-3 mr-1" />}Add to receipt</Button>
                           </div>
                           {/* Desktop: table */}
                           <div className="hidden sm:block rounded-md border overflow-x-auto"><Table><TableHeader><TableRow>
-                            <TableHead className="h-5 text-[10px]">Product</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Qty</TableHead><TableHead className="h-5 text-[10px] w-14">Unit</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Cost/U</TableHead><TableHead className="h-5 text-[10px] w-28">Condition</TableHead><TableHead className="h-5 w-10"></TableHead>
+                            <TableHead className="h-5 text-[10px]">Product</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Qty</TableHead><TableHead className="h-5 text-[10px] w-14">Unit</TableHead><TableHead className="h-5 text-[10px] text-right w-20">Cost/U</TableHead><TableHead className="h-5 text-[10px] w-28">Condition</TableHead><TableHead className="h-5 text-[10px] w-32">Expiry</TableHead><TableHead className="h-5 w-10"></TableHead>
                           </TableRow></TableHeader><TableBody><TableRow className="border-dashed border-b-emerald-300 dark:border-b-emerald-600">
                             <TableCell className="py-0.5">
                               <PaginatedCombobox
                                 items={pickItems}
                                 value={sel.productId ? String(sel.productId) : ''}
-                                onChange={v => { setStockInPickInputs(prev => ({ ...prev, _selected: { productId: parseInt(v), qty: prev['_selected']?.qty || 1, unit: prev['_selected']?.unit || 'pcs', costPerUnit: prev['_selected']?.costPerUnit || 0, notes: prev['_selected']?.notes || '', conditionId: prev['_selected']?.conditionId ?? null } })) }}
+                                onChange={v => { setStockInPickInputs(prev => ({ ...prev, _selected: { productId: parseInt(v), qty: prev['_selected']?.qty || 1, unit: prev['_selected']?.unit || 'pcs', costPerUnit: prev['_selected']?.costPerUnit || 0, notes: prev['_selected']?.notes || '', conditionId: prev['_selected']?.conditionId ?? null, expiry: prev['_selected']?.expiry || '' } })) }}
                                 placeholder="Select product..."
                                 perPage={20}
                                 contentClassName="w-64"
@@ -2758,7 +2850,8 @@ export default function IMSApp() {
                             <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={sel.unit || 'pcs'} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], unit: v } as any }))} size="xs" modalTitle="Unit of Measure" /></TableCell>
                             <TableCell className="py-0.5"><Input type="number" step="0.01" min={0} value={sel.costPerUnit || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], costPerUnit: parseFloat(e.target.value) || 0 } as any }))} className="h-5 text-[11px] w-20 text-right" /></TableCell>
                             <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={sel.conditionId ? String(sel.conditionId) : ''} onChange={v => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], conditionId: parseInt(v) } as any }))} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
-                            <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem || !sel.productId} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!sel.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }; if (!sel.qty || sel.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: sel.productId, warehouseId: r.warehouseId, quantity: sel.qty, unit: sel.unit || 'pcs', costPerUnit: sel.costPerUnit || 0, notes: '', conditionId: sel.conditionId ?? null }); setStockInPickInputs(prev => { const n = { ...prev }; delete n['_selected']; return n }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
+                            <TableCell className="py-0.5"><Input type="date" value={sel.expiry || ''} onChange={e => setStockInPickInputs(prev => ({ ...prev, _selected: { ...prev['_selected'], expiry: e.target.value } as any }))} title="Batch expiry (optional)" className="h-5 text-[11px]" /></TableCell>
+                            <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem || !sel.productId} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!sel.productId) { toast({ title: 'Select a product', variant: 'destructive' }); return }; if (!sel.qty || sel.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: sel.productId, warehouseId: r.warehouseId, quantity: sel.qty, unit: sel.unit || 'pcs', costPerUnit: sel.costPerUnit || 0, notes: '', conditionId: sel.conditionId ?? null, expiry: sel.expiry || '' }); setStockInPickInputs(prev => { const n = { ...prev }; delete n['_selected']; return n }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
                           </TableRow></TableBody></Table></div>
                         </div>)
                       })()
@@ -2777,7 +2870,8 @@ export default function IMSApp() {
                                   <Input type="number" step="0.01" min={0} value={inp.costPerUnit || ''} onChange={e => updateInRowInput(prod.id, { costPerUnit: parseFloat(e.target.value) || 0 })} placeholder="Cost/U" className="h-6 text-[11px] text-right" />
                                 </div>
                                 <PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={inp.conditionId ? String(inp.conditionId) : ''} onChange={v => updateInRowInput(prod.id, { conditionId: parseInt(v) })} placeholder="Condition —" compact contentClassName="w-56" />
-                                <Button size="sm" disabled={addingItem} className="h-6 text-[10px] bg-emerald-600 text-white w-full" onClick={() => { if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: prod.id, warehouseId: r.warehouseId, quantity: inp.qty, unit: inp.unit, costPerUnit: inp.costPerUnit || 0, notes: inp.notes || '', conditionId: inp.conditionId ?? null }); updateInRowInput(prod.id, { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }) }}>{addingItem ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Plus className="w-3 h-3 mr-1" />}Add</Button>
+                                <Input type="date" value={inp.expiry} onChange={e => updateInRowInput(prod.id, { expiry: e.target.value })} title="Batch expiry (optional)" className="h-6 text-[11px]" />
+                                <Button size="sm" disabled={addingItem} className="h-6 text-[10px] bg-emerald-600 text-white w-full" onClick={() => { if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: prod.id, warehouseId: r.warehouseId, quantity: inp.qty, unit: inp.unit, costPerUnit: inp.costPerUnit || 0, notes: inp.notes || '', conditionId: inp.conditionId ?? null, expiry: inp.expiry || '' }); updateInRowInput(prod.id, { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null, expiry: '' }) }}>{addingItem ? <Loader2 className="w-3 h-3 mr-1 animate-spin" /> : <Plus className="w-3 h-3 mr-1" />}Add</Button>
                               </div>)})}
                           </div>
                           {/* Desktop: table */}
@@ -2791,7 +2885,8 @@ export default function IMSApp() {
                                 <TableCell className="py-0.5"><PaginatedCombobox items={SORTED_MEASUREMENTS.map(m => ({ value: m, label: m }))} value={inp.unit} onChange={v => updateInRowInput(prod.id, { unit: v })} size="xs" modalTitle="Unit of Measure" /></TableCell>
                                 <TableCell className="py-0.5"><Input type="number" step="0.01" min={0} value={inp.costPerUnit || ''} onChange={e => updateInRowInput(prod.id, { costPerUnit: parseFloat(e.target.value) || 0 })} className="h-5 text-[11px] w-20 text-right" /></TableCell>
                                 <TableCell className="py-0.5"><PaginatedCombobox items={conditions.filter(c=>c.enterpriseId===eid||role==='super_admin').map(c=>({value:String(c.id),label:c.name}))} value={inp.conditionId ? String(inp.conditionId) : ''} onChange={v => updateInRowInput(prod.id, { conditionId: parseInt(v) })} placeholder="Condition —" compact contentClassName="w-56" /></TableCell>
-                                <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: prod.id, warehouseId: r.warehouseId, quantity: inp.qty, unit: inp.unit, costPerUnit: inp.costPerUnit || 0, notes: inp.notes || '', conditionId: inp.conditionId ?? null }); updateInRowInput(prod.id, { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
+                                <TableCell className="py-0.5"><Input type="date" value={inp.expiry} onChange={e => updateInRowInput(prod.id, { expiry: e.target.value })} title="Batch expiry (optional)" className="h-5 text-[11px]" /></TableCell>
+                                <TableCell className="py-0.5 text-right"><Button size="sm" disabled={addingItem} className="h-5 text-[10px] bg-emerald-600 text-white px-1.5" onClick={() => { if (!inp.qty || inp.qty < 1) { toast({ title: 'Qty ≥ 1', variant: 'destructive' }); return }; addPendingInItem(r.id, { productId: prod.id, warehouseId: r.warehouseId, quantity: inp.qty, unit: inp.unit, costPerUnit: inp.costPerUnit || 0, notes: inp.notes || '', conditionId: inp.conditionId ?? null, expiry: inp.expiry || '' }); updateInRowInput(prod.id, { qty: 1, unit: 'pcs', costPerUnit: 0, notes: '', conditionId: null, expiry: '' }) }}>{addingItem ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}</Button></TableCell>
                               </TableRow>)})}
                           </TableBody></Table></div>
                           <Pager page={stockInProductPage} totalPages={totalPages} onPageChange={setStockInProductPage} />
@@ -3846,6 +3941,341 @@ export default function IMSApp() {
     )
 
     // ─── Sales / POS / Customers / Reports (self-contained section) ────
+    // ─── EXPENSES (daily expenses ledger) ──────────────────
+    if (page === 'expenses' && hasPermission(role!, 'expenses:view' as any)) return (() => {
+      const EXPENSE_CATEGORIES = ['rent', 'utilities', 'salaries', 'transport', 'supplies', 'maintenance', 'marketing', 'tax_fees', 'other']
+      const catLabel = (c: string) => c.replace('_', ' ').replace(/\b\w/g, m => m.toUpperCase())
+      const catColor = (c: string) => ({
+        rent: 'bg-purple-100 text-purple-700 dark:bg-purple-500/20 dark:text-purple-400',
+        utilities: 'bg-cyan-100 text-cyan-700 dark:bg-cyan-500/20 dark:text-cyan-400',
+        salaries: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400',
+        transport: 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400',
+        supplies: 'bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-400',
+        maintenance: 'bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-400',
+        marketing: 'bg-pink-100 text-pink-700 dark:bg-pink-500/20 dark:text-pink-400',
+        tax_fees: 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400',
+        other: 'bg-slate-100 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400',
+      } as Record<string, string>)[c] || 'bg-slate-100 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400'
+      const q = expenseSearch.trim().toLowerCase()
+      const fromMs = expenseFrom ? new Date(expenseFrom + 'T00:00:00.000').getTime() : null
+      const toMs = expenseTo ? new Date(expenseTo + 'T23:59:59.999').getTime() : null
+      const filteredExpenses = expensesData.filter(e => {
+        const spentMs = new Date(e.spentAt).getTime()
+        if (fromMs !== null && spentMs < fromMs) return false
+        if (toMs !== null && spentMs > toMs) return false
+        if (expenseCategoryFilter && e.category !== expenseCategoryFilter) return false
+        if (q && !`${e.description} ${e.category}`.toLowerCase().includes(q)) return false
+        return true
+      }).sort((a, b) => new Date(b.spentAt).getTime() - new Date(a.spentAt).getTime())
+      const totalFiltered = filteredExpenses.reduce((s, e) => s + Number(e.amount || 0), 0)
+      const todayStr = new Date().toISOString().slice(0, 10)
+      const todayTotal = expensesData.filter(e => new Date(e.spentAt).toISOString().slice(0, 10) === todayStr).reduce((s, e) => s + Number(e.amount || 0), 0)
+      const monthPrefix = new Date().toISOString().slice(0, 7)
+      const monthTotal = expensesData.filter(e => new Date(e.spentAt).toISOString().slice(0, 7) === monthPrefix).reduce((s, e) => s + Number(e.amount || 0), 0)
+      const canManage = hasPermission(role!, 'expenses:create' as any) || hasPermission(role!, 'expenses:edit' as any)
+      const submitExpense = async () => {
+        const d = expenseDlg
+        if (!d.amount || Number(d.amount) <= 0) { toast({ title: 'Amount must be positive', variant: 'destructive' }); return }
+        if (!d.spentAt) { toast({ title: 'Date is required', variant: 'destructive' }); return }
+        setExpenseDlg(s => ({ ...s, submitting: true }))
+        try {
+          const body: any = {
+            category: d.category || 'other',
+            description: d.description.trim(),
+            amount: Number(d.amount),
+            spentAt: new Date(d.spentAt + 'T12:00:00').getTime(),
+            warehouseId: d.warehouseId === '' ? null : d.warehouseId,
+          }
+          if (d.edit) await apiFetch(`/expenses/${d.edit.id}`, { method: 'PUT', body: JSON.stringify(body) })
+          else {
+            // Super admins have no enterprise of their own — the picker decides.
+            if (d.enterpriseId !== '') body.enterpriseId = d.enterpriseId
+            else if (d.warehouseId !== '') { const wh = warehouses.find(w => w.id === d.warehouseId); if (wh) body.enterpriseId = wh.enterpriseId }
+            await apiFetch('/expenses', { method: 'POST', body: JSON.stringify(body) })
+          }
+          toast({ title: d.edit ? 'Expense updated' : 'Expense recorded' })
+          setExpenseDlg(s => ({ ...s, open: false, submitting: false }))
+          await loadData(false)
+        } catch (e: any) {
+          toast({ title: e.message, variant: 'destructive' })
+          setExpenseDlg(s => ({ ...s, submitting: false }))
+        }
+      }
+      return (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h1 className="text-2xl font-bold">Expenses</h1>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('expenses', ['Date', 'Category', 'Description', 'Warehouse', 'Amount'], filteredExpenses.map(e => [csvDate(e.spentAt), catLabel(e.category), e.description, warehouses.find(w => w.id === e.warehouseId)?.name || '—', Number(e.amount)]))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
+              {hasPermission(role!, 'expenses:create' as any) && <Button size="sm" className="h-8 text-xs bg-gradient-to-r from-rose-600 to-red-600 text-white" onClick={() => setExpenseDlg({ open: true, edit: null, category: 'other', description: '', amount: '', spentAt: new Date().toISOString().slice(0, 10), warehouseId: '', enterpriseId: role === 'super_admin' ? (enterprises[0]?.id ?? '') : (auth.enterpriseId ?? ''), submitting: false })}><Plus className="w-3.5 h-3.5 mr-1" />New Expense</Button>}
+            </div>
+          </div>
+          <div className="grid grid-cols-3 gap-3">
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Today</div><div className="text-lg font-bold text-rose-600 dark:text-rose-400">{fmt(todayTotal)}</div></CardContent></Card>
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">This Month</div><div className="text-lg font-bold">{fmt(monthTotal)}</div></CardContent></Card>
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Filtered Total</div><div className="text-lg font-bold">{fmt(totalFiltered)} <span className="text-xs font-normal text-muted-foreground">({filteredExpenses.length})</span></div></CardContent></Card>
+          </div>
+          <Card className="shadow-sm"><CardContent className="p-3 flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-40"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={expenseSearch} onChange={e => setExpenseSearch(e.target.value)} placeholder="Search description / category…" className="h-8 text-xs pl-7" /></div>
+            <PaginatedCombobox items={[{ value: '', label: 'All categories' }, ...EXPENSE_CATEGORIES.map(c => ({ value: c, label: catLabel(c) }))]} value={expenseCategoryFilter} onChange={setExpenseCategoryFilter} triggerClassName="w-40" modalTitle="Category" />
+            <Input type="date" value={expenseFrom} onChange={e => setExpenseFrom(e.target.value)} className="h-8 text-xs w-36" />
+            <Input type="date" value={expenseTo} onChange={e => setExpenseTo(e.target.value)} className="h-8 text-xs w-36" />
+          </CardContent></Card>
+          <Card className="shadow-sm"><CardContent className="p-0">
+            <div className="sm:hidden space-y-2 p-3">
+              {filteredExpenses.length === 0 && <div className="text-center text-xs text-muted-foreground py-8">No expenses recorded.</div>}
+              {filteredExpenses.slice(0, 30).map(e => (
+                <div key={e.id} className="border rounded-lg p-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2"><Badge className={`${catColor(e.category)} border-0 text-[10px]`}>{catLabel(e.category)}</Badge><span className="text-sm font-bold text-rose-600 dark:text-rose-400">{fmt(Number(e.amount))}</span></div>
+                  <div className="text-xs font-medium">{e.description || '—'}</div>
+                  <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                    <span>{new Date(e.spentAt).toLocaleDateString()}</span>
+                    <div className="flex items-center gap-1">
+                      <span>{warehouses.find(w => w.id === e.warehouseId)?.name || 'All warehouses'}</span>
+                      {canManage && <>
+                        <Button size="sm" variant="ghost" className="h-5 w-5 p-0" onClick={() => setExpenseDlg({ open: true, edit: e, category: e.category, description: e.description, amount: String(e.amount), spentAt: new Date(e.spentAt).toISOString().slice(0, 10), warehouseId: e.warehouseId ?? '', enterpriseId: e.enterpriseId ?? '', submitting: false })}><Pencil className="w-3 h-3" /></Button>
+                        {hasPermission(role!, 'expenses:delete' as any) && <Button size="sm" variant="ghost" className="h-5 w-5 p-0 text-red-500" onClick={() => crud.remove(`/expenses/${e.id}`)}>{isCrudLoading('remove', `/expenses/${e.id}`) ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}</Button>}
+                      </>}
+                    </div>
+                  </div>
+                </div>))}
+            </div>
+            <div className="hidden sm:block overflow-x-auto"><Table>
+              <TableHeader><TableRow>
+                <TableHead className="h-8 text-xs">Date</TableHead>
+                <TableHead className="h-8 text-xs">Category</TableHead>
+                <TableHead className="h-8 text-xs">Description</TableHead>
+                <TableHead className="h-8 text-xs">Warehouse</TableHead>
+                <TableHead className="h-8 text-xs text-right">Amount</TableHead>
+                {canManage && <TableHead className="h-8 text-xs text-right">Actions</TableHead>}
+              </TableRow></TableHeader>
+              <TableBody>
+                {filteredExpenses.length === 0 && <TableRow><TableCell colSpan={canManage ? 6 : 5} className="text-center text-xs text-muted-foreground py-8">No expenses recorded.</TableCell></TableRow>}
+                {filteredExpenses.map(e => (
+                  <TableRow key={e.id}>
+                    <TableCell className="py-2 text-xs text-muted-foreground">{new Date(e.spentAt).toLocaleDateString()}</TableCell>
+                    <TableCell className="py-2"><Badge className={`${catColor(e.category)} border-0 text-[10px]`}>{catLabel(e.category)}</Badge></TableCell>
+                    <TableCell className="py-2 text-xs max-w-64 truncate">{e.description || '—'}</TableCell>
+                    <TableCell className="py-2 text-xs text-muted-foreground">{warehouses.find(w => w.id === e.warehouseId)?.name || 'All'}</TableCell>
+                    <TableCell className="py-2 text-xs text-right font-bold text-rose-600 dark:text-rose-400">{fmt(Number(e.amount))}</TableCell>
+                    {canManage && <TableCell className="py-2 text-right">
+                      <Button size="sm" variant="ghost" className="h-6 w-6 p-0" onClick={() => setExpenseDlg({ open: true, edit: e, category: e.category, description: e.description, amount: String(e.amount), spentAt: new Date(e.spentAt).toISOString().slice(0, 10), warehouseId: e.warehouseId ?? '', enterpriseId: e.enterpriseId ?? '', submitting: false })}><Pencil className="w-3 h-3" /></Button>
+                      {hasPermission(role!, 'expenses:delete' as any) && <Button size="sm" variant="ghost" className="h-6 w-6 p-0 text-red-500" onClick={() => crud.remove(`/expenses/${e.id}`)} disabled={isCrudLoading('remove', `/expenses/${e.id}`)}>{isCrudLoading('remove', `/expenses/${e.id}`) ? <Loader2 className="w-3 h-3 animate-spin" /> : <Trash2 className="w-3 h-3" />}</Button>}
+                    </TableCell>}
+                  </TableRow>))}
+              </TableBody>
+            </Table></div>
+          </CardContent></Card>
+
+          <Dialog open={expenseDlg.open} onOpenChange={o => setExpenseDlg(s => ({ ...s, open: o }))}>
+            <DialogContent className="max-w-md w-[95vw]">
+              <DialogHeader><DialogTitle className="text-base font-bold flex items-center gap-1.5"><Wallet className="w-4 h-4 text-rose-500" />{expenseDlg.edit ? 'Edit Expense' : 'New Expense'}</DialogTitle></DialogHeader>
+              <div className="space-y-3">
+                {role === 'super_admin' && <div className="space-y-1"><Label className="text-xs">Enterprise</Label><PaginatedCombobox items={enterprises.map(en => ({ value: String(en.id), label: en.name }))} value={expenseDlg.enterpriseId === '' ? '' : String(expenseDlg.enterpriseId)} onChange={v => setExpenseDlg(s => ({ ...s, enterpriseId: v === '' ? '' : parseInt(v) }))} triggerClassName="w-full" modalTitle="Enterprise" placeholder="Select enterprise" /></div>}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1"><Label className="text-xs">Category</Label><PaginatedCombobox items={EXPENSE_CATEGORIES.map(c => ({ value: c, label: catLabel(c) }))} value={expenseDlg.category} onChange={v => setExpenseDlg(s => ({ ...s, category: v }))} triggerClassName="w-full" modalTitle="Category" /></div>
+                  <div className="space-y-1"><Label className="text-xs">Date</Label><Input type="date" value={expenseDlg.spentAt} onChange={e => setExpenseDlg(s => ({ ...s, spentAt: e.target.value }))} className="h-9 text-xs" /></div>
+                </div>
+                <div className="space-y-1"><Label className="text-xs">Amount</Label><Input type="number" step="0.01" min="0" value={expenseDlg.amount} onChange={e => setExpenseDlg(s => ({ ...s, amount: e.target.value }))} placeholder="0.00" className="h-9 text-xs" /></div>
+                <div className="space-y-1"><Label className="text-xs">Description</Label><Textarea value={expenseDlg.description} onChange={e => setExpenseDlg(s => ({ ...s, description: e.target.value }))} placeholder="What was this expense for?" className="text-xs min-h-16" /></div>
+                <div className="space-y-1"><Label className="text-xs">Warehouse (optional)</Label><PaginatedCombobox items={WAREHOUSE_PICKER_FILTERS(enterprises, warehouses).length > 0 ? [] : [{ value: '', label: 'All warehouses / none' }, ...warehouses.map(w => ({ value: String(w.id), label: w.name }))]} value={expenseDlg.warehouseId === '' ? '' : String(expenseDlg.warehouseId)} onChange={v => setExpenseDlg(s => ({ ...s, warehouseId: v === '' ? '' : parseInt(v) }))} triggerClassName="w-full" modalTitle="Warehouse" placeholder="All warehouses / none" /></div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setExpenseDlg(s => ({ ...s, open: false }))}>Cancel</Button>
+                <Button onClick={submitExpense} disabled={expenseDlg.submitting} className="bg-gradient-to-r from-rose-600 to-red-600 text-white">{expenseDlg.submitting ? <Loader2 className="w-4 h-4 animate-spin mr-1.5" /> : null}{expenseDlg.edit ? 'Save' : 'Record'}</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+        </div>
+      )
+    })()
+
+    // ─── BATCHES (batch number + expiry tracking) ───────────
+    if (page === 'batches' && hasPermission(role!, 'lots:view' as any)) return (() => {
+      const now = Date.now()
+      const in30 = now + 30 * 86400000
+      const expiryState = (l: Lot): '' | 'expired' | 'expiring' => {
+        if (!l.expiryDate) return ''
+        if (l.expiryDate <= now) return 'expired'
+        if (l.expiryDate <= in30) return 'expiring'
+        return ''
+      }
+      const q = batchesSearch.trim().toLowerCase()
+      const filteredBatches = allLots.filter(l => {
+        if (batchesWarehouseFilter !== '' && l.warehouseId !== batchesWarehouseFilter) return false
+        const isOpen = l.remainingQty > 0 && !l.closedAt
+        if (batchesFilter === 'open' && !isOpen) return false
+        if (batchesFilter === 'closed' && isOpen) return false
+        if (batchesFilter === 'expired' && expiryState(l) !== 'expired') return false
+        if (batchesFilter === 'expiring' && expiryState(l) !== 'expiring') return false
+        if (q) {
+          const prod = products.find(p => p.id === l.productId)
+          const hay = `${l.lotNumber} ${prod?.name || ''} ${prod?.sku || ''} ${l.supplierName || ''}`.toLowerCase()
+          if (!hay.includes(q)) return false
+        }
+        return true
+      }).sort((a, b) => new Date(b.receivedDate).getTime() - new Date(a.receivedDate).getTime())
+      const batchTotalPages = Math.max(1, Math.ceil(filteredBatches.length / BATCHES_PER_PAGE))
+      const safeBatchPage = Math.min(batchesPage, batchTotalPages)
+      const pagedBatches = filteredBatches.slice((safeBatchPage - 1) * BATCHES_PER_PAGE, safeBatchPage * BATCHES_PER_PAGE)
+      const expiredCount = allLots.filter(l => expiryState(l) === 'expired').length
+      const expiringCount = allLots.filter(l => expiryState(l) === 'expiring').length
+      return (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h1 className="text-2xl font-bold">Batches</h1>
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => exportCsv('batches', ['Batch Number', 'Item', 'SKU', 'Warehouse', 'Qty', 'Remaining', 'Cost/Unit', 'Supplier', 'Received', 'Expiry', 'Status'], filteredBatches.map(l => { const prod = products.find(p => p.id === l.productId); const st = expiryState(l); return [l.lotNumber, prod?.name || `#${l.productId}`, prod?.sku || '', warehouses.find(w => w.id === l.warehouseId)?.name || `#${l.warehouseId}`, l.quantity, l.remainingQty, Number(l.costPerUnit || 0), l.supplierName || '', csvDate(l.receivedDate), l.expiryDate ? csvDate(l.expiryDate) : '', st === 'expired' ? 'Expired' : st === 'expiring' ? 'Expiring soon' : (l.remainingQty > 0 && !l.closedAt ? 'Open' : 'Closed')] }))}><FileSpreadsheet className="w-3.5 h-3.5 mr-1" />CSV</Button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Total Batches</div><div className="text-lg font-bold">{fmtN(allLots.length)}</div></CardContent></Card>
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Open</div><div className="text-lg font-bold text-emerald-600 dark:text-emerald-400">{fmtN(allLots.filter(l => l.remainingQty > 0 && !l.closedAt).length)}</div></CardContent></Card>
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Expiring ≤ 30d</div><div className={`text-lg font-bold ${expiringCount > 0 ? 'text-amber-600 dark:text-amber-400' : ''}`}>{fmtN(expiringCount)}</div></CardContent></Card>
+            <Card className="shadow-sm"><CardContent className="p-3"><div className="text-[10px] text-muted-foreground uppercase tracking-wide">Expired</div><div className={`text-lg font-bold ${expiredCount > 0 ? 'text-red-600 dark:text-red-400' : ''}`}>{fmtN(expiredCount)}</div></CardContent></Card>
+          </div>
+          <Card className="shadow-sm"><CardContent className="p-3 flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-40"><Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2 top-1/2 -translate-y-1/2" /><Input value={batchesSearch} onChange={e => { setBatchesSearch(e.target.value); setBatchesPage(1) }} placeholder="Search batch / item / supplier…" className="h-8 text-xs pl-7" /></div>
+            <PaginatedCombobox items={[{ value: '', label: 'All statuses' }, { value: 'open', label: 'Open' }, { value: 'closed', label: 'Closed' }, { value: 'expiring', label: 'Expiring soon' }, { value: 'expired', label: 'Expired' }]} value={batchesFilter} onChange={v => { setBatchesFilter(v as any); setBatchesPage(1) }} triggerClassName="w-36" modalTitle="Status" />
+            <PaginatedCombobox items={[{ value: '', label: 'All warehouses' }, ...warehouses.map(w => ({ value: String(w.id), label: w.name }))]} value={batchesWarehouseFilter === '' ? '' : String(batchesWarehouseFilter)} onChange={v => { setBatchesWarehouseFilter(v === '' ? '' : parseInt(v)); setBatchesPage(1) }} triggerClassName="w-40" modalTitle="Warehouse" placeholder="All warehouses" />
+          </CardContent></Card>
+          <Card className="shadow-sm"><CardContent className="p-0">
+            <div className="sm:hidden space-y-2 p-3">
+              {pagedBatches.length === 0 && <div className="text-center text-xs text-muted-foreground py-8">No batches match.</div>}
+              {pagedBatches.map(l => { const prod = products.find(p => p.id === l.productId); const st = expiryState(l)
+                return (
+                <div key={l.id} className="border rounded-lg p-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2"><span className="text-[11px] font-mono font-semibold truncate">{l.lotNumber}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {st === 'expired' && <Badge className="bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400 border-0 text-[9px]">Expired</Badge>}
+                      {st === 'expiring' && <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px]">Expiring</Badge>}
+                      {l.remainingQty > 0 && !l.closedAt ? <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">Open</Badge> : <Badge className="bg-slate-100 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400 border-0 text-[9px]">Closed</Badge>}
+                    </div></div>
+                  <div className="text-xs font-medium">{prod?.name || `Item #${l.productId}`}</div>
+                  <div className="grid grid-cols-2 gap-x-2 text-[10px] text-muted-foreground">
+                    <div>Remaining: <span className="font-mono font-semibold text-foreground">{l.remainingQty}</span> / {l.quantity}</div>
+                    <div>Cost/U: <span className="font-medium text-foreground">{fmt(l.costPerUnit)}</span></div>
+                    <div>Received: {new Date(l.receivedDate).toLocaleDateString()}</div>
+                    <div>{l.expiryDate ? <>Expiry: <span className={st === 'expired' ? 'text-red-600 dark:text-red-400 font-semibold' : st === 'expiring' ? 'text-amber-600 dark:text-amber-400 font-semibold' : ''}>{new Date(l.expiryDate).toLocaleDateString()}</span></> : 'No expiry'}</div>
+                  </div>
+                </div>)})}
+            </div>
+            <div className="hidden sm:block overflow-x-auto"><Table>
+              <TableHeader><TableRow>
+                <TableHead className="h-8 text-xs">Batch Number</TableHead>
+                <TableHead className="h-8 text-xs">Item</TableHead>
+                <TableHead className="h-8 text-xs">Warehouse</TableHead>
+                <TableHead className="h-8 text-xs text-right">Qty</TableHead>
+                <TableHead className="h-8 text-xs text-right">Remaining</TableHead>
+                <TableHead className="h-8 text-xs text-right">Cost/Unit</TableHead>
+                <TableHead className="h-8 text-xs">Supplier</TableHead>
+                <TableHead className="h-8 text-xs">Received</TableHead>
+                <TableHead className="h-8 text-xs">Expiry</TableHead>
+                <TableHead className="h-8 text-xs text-center">Status</TableHead>
+              </TableRow></TableHeader>
+              <TableBody>
+                {pagedBatches.length === 0 && <TableRow><TableCell colSpan={10} className="text-center text-xs text-muted-foreground py-8">No batches match.</TableCell></TableRow>}
+                {pagedBatches.map(l => { const prod = products.find(p => p.id === l.productId); const st = expiryState(l)
+                  return (
+                  <TableRow key={l.id} className={st === 'expired' ? 'bg-red-50/50 dark:bg-red-500/5' : st === 'expiring' ? 'bg-amber-50/50 dark:bg-amber-500/5' : ''}>
+                    <TableCell className="py-2 text-xs font-mono">{l.lotNumber}</TableCell>
+                    <TableCell className="py-2 text-xs"><span className="font-medium">{prod?.name || `#${l.productId}`}</span> {prod?.sku && <span className="text-muted-foreground font-mono text-[10px]"> {prod.sku}</span>}</TableCell>
+                    <TableCell className="py-2 text-xs text-muted-foreground">{warehouses.find(w => w.id === l.warehouseId)?.name || `#${l.warehouseId}`}</TableCell>
+                    <TableCell className="py-2 text-xs text-right font-mono">{l.quantity}</TableCell>
+                    <TableCell className="py-2 text-xs text-right font-mono">{l.remainingQty}</TableCell>
+                    <TableCell className="py-2 text-xs text-right">{fmt(l.costPerUnit)}</TableCell>
+                    <TableCell className="py-2 text-xs text-muted-foreground">{l.supplierName || '—'}</TableCell>
+                    <TableCell className="py-2 text-xs text-muted-foreground">{new Date(l.receivedDate).toLocaleDateString()}</TableCell>
+                    <TableCell className="py-2 text-xs">{l.expiryDate ? <span className={st === 'expired' ? 'text-red-600 dark:text-red-400 font-semibold' : st === 'expiring' ? 'text-amber-600 dark:text-amber-400 font-semibold' : ''}>{new Date(l.expiryDate).toLocaleDateString()}</span> : <span className="text-muted-foreground">—</span>}</TableCell>
+                    <TableCell className="py-2 text-center">
+                      {st === 'expired' && <Badge className="bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400 border-0 text-[9px]">Expired</Badge>}
+                      {st === 'expiring' && <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px]">Expiring</Badge>}
+                      {st === '' && (l.remainingQty > 0 && !l.closedAt ? <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">Open</Badge> : <Badge className="bg-slate-100 text-slate-600 dark:bg-slate-500/20 dark:text-slate-400 border-0 text-[9px]">Closed</Badge>)}
+                    </TableCell>
+                  </TableRow>)})}
+              </TableBody>
+            </Table></div>
+          </CardContent>
+          <div className="p-3 pt-0"><Pager page={safeBatchPage} totalPages={batchTotalPages} onPageChange={setBatchesPage} total={filteredBatches.length} /></div>
+          </Card>
+        </div>
+      )
+    })()
+
+    // ─── SYNC CENTER (offline status + outbox queue) ────────
+    if (page === 'sync') return (() => {
+      const effectiveOffline = !offline.online || offline.simulated
+      const fmtBytes = (n: number) => n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${(n / 1024).toFixed(0)} KB` : `${n} B`
+      return (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h1 className="text-2xl font-bold">Sync Center</h1>
+            <Badge className={`${effectiveOffline ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400'} border-0`}>
+              {effectiveOffline ? <CloudOff className="w-3 h-3 mr-1" /> : <Cloud className="w-3 h-3 mr-1" />}
+              {offline.simulated ? 'Simulated offline' : offline.online ? 'Online' : 'Offline'}
+            </Badge>
+          </div>
+
+          <Card className="shadow-sm"><CardContent className="p-4 space-y-4">
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              This app works fully offline. Every page you visit is mirrored into your browser's storage, and any change you make
+              while disconnected (sales, stock in/out, expenses, items, customers…) is queued here and replayed automatically the
+              moment connectivity returns — including exact ordering and id remapping.
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-lg bg-muted/40 p-3"><div className="text-[10px] text-muted-foreground uppercase">Queued</div><div className="text-lg font-bold">{offline.pending}</div></div>
+              <div className="rounded-lg bg-muted/40 p-3"><div className="text-[10px] text-muted-foreground uppercase">Needs review</div><div className={`text-lg font-bold ${offline.failed > 0 ? 'text-red-600 dark:text-red-400' : ''}`}>{offline.failed}</div></div>
+              <div className="rounded-lg bg-muted/40 p-3"><div className="text-[10px] text-muted-foreground uppercase">Last sync</div><div className="text-sm font-bold mt-1">{offline.lastSyncAt ? new Date(offline.lastSyncAt).toLocaleTimeString() : '—'}</div></div>
+              <div className="rounded-lg bg-muted/40 p-3"><div className="text-[10px] text-muted-foreground uppercase">Local storage</div><div className="text-sm font-bold mt-1">{syncStorage ? `${fmtBytes(syncStorage.usage)}${syncStorage.quota ? ` / ${fmtBytes(syncStorage.quota)}` : ''}` : '—'}</div></div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={offline.syncing || effectiveOffline || (offline.pending === 0 && offline.failed === 0)} onClick={async () => { const r = await flushOutbox(); if (r.synced > 0) toast({ title: `Synced ${r.synced} change(s)` }); else if (r.failed > 0) toast({ title: `${r.failed} item(s) need review`, variant: 'destructive' }); else toast({ title: 'Nothing to sync' }) }}>
+                {offline.syncing ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5 mr-1" />}Sync now
+              </Button>
+              <Button size="sm" variant="outline" disabled={offline.failed === 0} onClick={async () => { await retryFailed(auth.userId || undefined); toast({ title: 'Failed items re-queued' }) }}><RotateCcw className="w-3.5 h-3.5 mr-1" />Retry failed</Button>
+              <Button size="sm" variant="outline" disabled={offline.failed === 0} onClick={async () => { await discardFailed(auth.userId || undefined); toast({ title: 'Failed items discarded' }) }}><Trash className="w-3.5 h-3.5 mr-1" />Discard failed</Button>
+              <Button size="sm" variant="outline" className="text-red-600 border-red-200 hover:bg-red-50 dark:hover:bg-red-500/10" onClick={async () => { if (!window.confirm('Clear ALL offline data (cached mirror + queued changes)? Queued changes that never synced will be LOST.')) return; await wipeAll(); await offline.refreshCounts(); setSyncQueue([]); toast({ title: 'Offline data cleared' }) }}><HardDriveDownload className="w-3.5 h-3.5 mr-1 rotate-180" />Clear offline data</Button>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
+              <div>
+                <div className="text-xs font-semibold">Simulate offline</div>
+                <div className="text-[10px] text-muted-foreground">Force the app offline to test offline behaviour without disconnecting.</div>
+              </div>
+              <Switch checked={offline.simulated} onCheckedChange={v => { offline.setSimulated(v); saveSimulatedPreference(v); if (!v) { import('@/lib/offline/replay').then(m => { m.flushOutbox().catch(() => {}) }).catch(() => {}) }; toast({ title: v ? 'Simulated offline ON — all changes now queue locally' : 'Back online — replaying queued changes' }) }} />
+            </div>
+          </CardContent></Card>
+
+          <Card className="shadow-sm"><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2"><Database className="w-4 h-4 text-violet-500" />Outbox queue ({syncQueue.length})</CardTitle></CardHeader>
+            <CardContent className="p-0">
+              {syncQueue.length === 0 ? <div className="text-center text-xs text-muted-foreground py-8">Nothing queued — every change is synced.</div> : (
+                <div className="max-h-96 overflow-y-auto"><Table>
+                  <TableHeader className="sticky top-0 bg-card"><TableRow>
+                    <TableHead className="h-8 text-xs">#</TableHead>
+                    <TableHead className="h-8 text-xs">Method</TableHead>
+                    <TableHead className="h-8 text-xs">Operation</TableHead>
+                    <TableHead className="h-8 text-xs">Queued at</TableHead>
+                    <TableHead className="h-8 text-xs">Status</TableHead>
+                  </TableRow></TableHeader>
+                  <TableBody>
+                    {syncQueue.map(i => (
+                      <TableRow key={i.id}>
+                        <TableCell className="py-1.5 text-xs text-muted-foreground">{i.id}</TableCell>
+                        <TableCell className="py-1.5"><Badge className={`${i.method === 'POST' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400' : i.method === 'PUT' ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400' : 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400'} border-0 text-[10px] font-mono`}>{i.method}</Badge></TableCell>
+                        <TableCell className="py-1.5 text-xs font-mono">{i.path}</TableCell>
+                        <TableCell className="py-1.5 text-xs text-muted-foreground">{new Date(i.ts).toLocaleString()}</TableCell>
+                        <TableCell className="py-1.5">
+                          {i.status === 'failed'
+                            ? <Tooltip><TooltipTrigger asChild><Badge className="bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400 border-0 text-[10px]">Failed</Badge></TooltipTrigger><TooltipContent className="max-w-72 text-xs">{i.lastError || 'Rejected by server'}</TooltipContent></Tooltip>
+                            : <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[10px]">Pending</Badge>}
+                        </TableCell>
+                      </TableRow>))}
+                  </TableBody>
+                </Table></div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      )
+    })()
+
     if (page === 'sales') return <SalesSection view="sales" />
     if (page === 'customers') return <SalesSection view="customers" />
     if (page === 'reports') return <SalesSection view="reports" />
@@ -3931,7 +4361,7 @@ export default function IMSApp() {
               // - Bottom "More" group: categories, orders, suppliers, audit, features
               const ORG_KEYS = new Set(['enterprises', 'branches', 'warehouses', 'users'])
               const INV_KEYS = new Set(['products', 'stock', 'sales', 'stockIn', 'stockOut', 'returns'])
-              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'customers', 'reports', 'audit', 'features', 'attachments', 'permissions', 'taxes'])
+              const MORE_KEYS = new Set(['categories', 'conditions', 'orders', 'suppliers', 'customers', 'reports', 'audit', 'features', 'attachments', 'permissions', 'taxes', 'expenses', 'batches', 'sync'])
               const present = new Set(navItems.map(n => n.key))
               const top = navItems.filter(n => n.key === 'dashboard')
               const org = navItems.filter(n => ORG_KEYS.has(n.key))
@@ -3963,6 +4393,13 @@ export default function IMSApp() {
           </nav>
 
           <div className="p-3 border-t space-y-2">
+            <button onClick={() => { setPage('sync'); setSidebarOpen(false) }}
+              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm transition ${!offline.online || offline.simulated ? 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-400' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}>
+              {offline.simulated || !offline.online ? <CloudOff className="w-4 h-4" /> : <Cloud className="w-4 h-4" />}
+              <span className="flex-1 text-left">{offline.simulated ? 'Offline (simulated)' : offline.online ? 'Online' : 'Offline'}</span>
+              {offline.pending > 0 && <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px] px-1.5">{offline.pending} queued</Badge>}
+              {offline.syncing && <Loader2 className="w-3 h-3 animate-spin" />}
+            </button>
             <button onClick={() => setTheme(isDark ? 'light' : 'dark')}
               className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground transition">
               {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -3980,6 +4417,10 @@ export default function IMSApp() {
             <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center"><Box className="w-3.5 h-3.5 text-white" /></div>
             <span className="font-bold text-sm">{t(locale, 'appName')}</span>
             <div className="ml-auto flex items-center gap-2">
+              <button onClick={() => setPage('sync')} title="Sync Center" className={`p-1.5 rounded-lg ${!offline.online || offline.simulated ? 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-500/10' : 'text-muted-foreground hover:bg-muted'}`}>
+                {offline.simulated || !offline.online ? <CloudOff className="w-4 h-4" /> : <Cloud className="w-4 h-4" />}
+                {offline.pending > 0 && <span className="absolute -top-1 -right-1 bg-amber-500 text-white text-[8px] rounded-full w-3.5 h-3.5 flex items-center justify-center font-bold">{offline.pending}</span>}
+              </button>
               <button onClick={() => setTheme(isDark ? 'light' : 'dark')} className="text-muted-foreground hover:text-foreground p-1.5 hover:bg-muted rounded-lg">
                 {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
               </button>
@@ -4500,6 +4941,7 @@ export default function IMSApp() {
                         <div><span className="text-muted-foreground">Source: </span><Badge className={`${l.source === 'stock_in' ? 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-400' : l.source === 'register_item' ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-400' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400'} border-0 text-[9px]`}>{l.source.replace('_', ' ')}</Badge></div>
                         <div className="col-span-2"><span className="text-muted-foreground">Supplier: </span><span className="font-medium">{l.supplierName || '—'}</span></div>
                         <div className="col-span-2"><span className="text-muted-foreground">Received: </span><span className="font-medium">{new Date(l.receivedDate).toLocaleDateString()}</span></div>
+                        <div className="col-span-2"><span className="text-muted-foreground">Expiry: </span>{l.expiryDate ? <span className={`font-medium ${l.expiryDate <= Date.now() ? 'text-red-600 dark:text-red-400' : l.expiryDate <= Date.now() + 30 * 86400000 ? 'text-amber-600 dark:text-amber-400' : ''}`}>{new Date(l.expiryDate).toLocaleDateString()}</span> : <span>—</span>}</div>
                         {l.notes && <div className="col-span-2 text-muted-foreground italic truncate">{l.notes}</div>}
                       </div>
                     </CardContent></Card>)})}
@@ -4515,10 +4957,12 @@ export default function IMSApp() {
                     <TableHead className="h-7 text-[10px]">Source</TableHead>
                     <TableHead className="h-7 text-[10px]">Condition</TableHead>
                     <TableHead className="h-7 text-[10px]">Received</TableHead>
+                    <TableHead className="h-7 text-[10px]">Expiry</TableHead>
                     <TableHead className="h-7 text-[10px] text-center">Status</TableHead>
                   </TableRow></TableHeader>
                   <TableBody>
                     {filteredLots.slice((lotsPage - 1) * LOTS_PER_PAGE, lotsPage * LOTS_PER_PAGE).map(l => { const lcond = conditions.find(c => c.id === l.conditionId)
+                      const expState = !l.expiryDate ? '' : l.expiryDate <= Date.now() ? 'expired' : l.expiryDate <= Date.now() + 30 * 86400000 ? 'expiring' : 'ok'
                       return (
                       <TableRow key={l.id}>
                         <TableCell className="py-1.5 text-[11px] font-mono">{l.lotNumber}</TableCell>
@@ -4529,7 +4973,8 @@ export default function IMSApp() {
                         <TableCell className="py-1.5 text-[11px]"><Badge className={`${l.source === 'stock_in' ? 'bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-400' : l.source === 'register_item' ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/20 dark:text-violet-400' : 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400'} border-0 text-[9px]`}>{l.source.replace('_', ' ')}</Badge></TableCell>
                         <TableCell className="py-1.5">{lcond ? <Badge className="bg-teal-100 text-teal-700 dark:bg-teal-500/20 dark:text-teal-400 border-0 text-[9px] h-4">{lcond.name}</Badge> : <span className="text-[10px] text-muted-foreground">—</span>}</TableCell>
                         <TableCell className="py-1.5 text-[11px] text-muted-foreground">{new Date(l.receivedDate).toLocaleDateString()}</TableCell>
-                        <TableCell className="py-1.5 text-center">{l.status === 'open' ? <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px]">Open</Badge> : <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">Closed</Badge>}</TableCell>
+                        <TableCell className="py-1.5 text-[11px]">{l.expiryDate ? <span className={expState === 'expired' ? 'text-red-600 dark:text-red-400 font-semibold' : expState === 'expiring' ? 'text-amber-600 dark:text-amber-400 font-semibold' : ''}>{new Date(l.expiryDate).toLocaleDateString()}</span> : <span className="text-muted-foreground">—</span>}</TableCell>
+                        <TableCell className="py-1.5 text-center">{l.status === 'open' ? <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px]">Open</Badge> : <Badge className="bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-400 border-0 text-[9px]">Closed</Badge>}{expState === 'expired' ? <Badge className="ml-1 bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-400 border-0 text-[9px]">Expired</Badge> : expState === 'expiring' ? <Badge className="ml-1 bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px]">Expiring</Badge> : null}</TableCell>
                       </TableRow>)})}
                   </TableBody>
                 </Table></div>
