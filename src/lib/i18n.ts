@@ -29,6 +29,29 @@ type TranslationKeys = {
   navBranches: string
   navUsers: string
   navRoles: string
+  navSales: string
+  navStockIn: string
+  navStockOut: string
+  navReturns: string
+  navConditions: string
+  navCustomers: string
+  navExpenses: string
+  navBatches: string
+  navTaxes: string
+  navReports: string
+  navPermissions: string
+  navAudit: string
+  navAttachments: string
+  navFeatures: string
+  navSync: string
+  navGroupOrganization: string
+  navGroupInventory: string
+  navGroupMore: string
+  statusOnline: string
+  statusOffline: string
+  statusOfflineSim: string
+  darkMode: string
+  lightMode: string
   // Dashboard
   kpiProducts: string
   kpiStockValue: string
@@ -163,6 +186,14 @@ const translations: Record<Locale, TranslationKeys> = {
     navDashboard: 'Dashboard', navProducts: 'Products', navStock: 'Stock', navOrders: 'Orders',
     navWarehouses: 'Warehouses', navSuppliers: 'Suppliers', navCategories: 'Categories',
     navEnterprises: 'Enterprises', navBranches: 'Branches', navUsers: 'Users', navRoles: 'Roles',
+    navSales: 'Sales', navStockIn: 'Stock In', navStockOut: 'Stock Out', navReturns: 'Returns',
+    navConditions: 'Conditions', navCustomers: 'Customers', navExpenses: 'Expenses',
+    navBatches: 'Batches', navTaxes: 'Tax Center', navReports: 'Reports',
+    navPermissions: 'Permission Manager', navAudit: 'Audit Log', navAttachments: 'Attachments',
+    navFeatures: 'Features', navSync: 'Sync Center',
+    navGroupOrganization: 'Organization', navGroupInventory: 'Inventory', navGroupMore: 'More',
+    statusOnline: 'Online', statusOffline: 'Offline', statusOfflineSim: 'Offline (simulated)',
+    darkMode: 'Dark Mode', lightMode: 'Light Mode',
     kpiProducts: 'Products', kpiStockValue: 'Stock Value', kpiPendingOrders: 'Pending Orders',
     kpiLowStock: 'Low Stock', kpiCategories: 'Categories', kpiWarehouses: 'Warehouses',
     kpiSuppliers: 'Suppliers', kpiEnterprises: 'Enterprises', kpiBranches: 'Branches',
@@ -203,6 +234,14 @@ const translations: Record<Locale, TranslationKeys> = {
     navDashboard: 'ዳሽቦርድ', navProducts: 'ምርቶች', navStock: 'ክምችት', navOrders: 'ትዕዛዞች',
     navWarehouses: 'ማከያዎች', navSuppliers: 'አቅራቢዎች', navCategories: 'ምድቦች',
     navEnterprises: 'ድርጆች', navBranches: 'ቅርንጫቶች', navUsers: 'ተጠቃሚዎች', navRoles: 'ሚናዎች',
+    navSales: 'ሽያጮች', navStockIn: 'ክምችት መግቢያ', navStockOut: 'ክምችት መውጫ', navReturns: 'ተመለሶች',
+    navConditions: 'ሁኔታዎች', navCustomers: 'ደንበኞች', navExpenses: 'ወጪዎች',
+    navBatches: 'ጥቅሎች', navTaxes: 'የታክስ ማዕከል', navReports: 'ሪፖርቶች',
+    navPermissions: 'የፍቃድ አስተዳደር', navAudit: 'የምርመራ መዝገብ', navAttachments: 'አባሪዎች',
+    navFeatures: 'ችሎታዎች', navSync: 'የማመሳሰል ማዕከል',
+    navGroupOrganization: 'ድርጅት', navGroupInventory: 'ክምችት', navGroupMore: 'ተጨማሪ',
+    statusOnline: 'መስመር ላይ', statusOffline: 'ከመስመር ውጭ', statusOfflineSim: 'ከመስመር ውጭ (በሙከራ)',
+    darkMode: 'ጨለማ ሁነታ', lightMode: 'ብርሃን ሁነታ',
     kpiProducts: 'ምርቶች', kpiStockValue: 'የክምችት ዋጋ', kpiPendingOrders: 'ቆይታ ላይ ያሉ',
     kpiLowStock: 'ዝቅተኛ ክምችት', kpiCategories: 'ምድቦች', kpiWarehouses: 'ማከያዎች',
     kpiSuppliers: 'አቅራቢዎች', kpiEnterprises: 'ድርጆች', kpiBranches: 'ቅርንጫቶች',
@@ -243,6 +282,14 @@ const translations: Record<Locale, TranslationKeys> = {
     navDashboard: 'Balballaa', navProducts: 'Oomishaalee', navStock: 'Qabeenya', navOrders: 'Ajajilee',
     navWarehouses: 'Mana qabeenya', navSuppliers: 'Kennitoota', navCategories: 'Gurmiilee',
     navEnterprises: 'Dhaabbileewwan', navBranches: 'Daangaalee', navUsers: 'Fayyadamtoota', navRoles: 'Gahee',
+    navSales: 'Gurgurtaa', navStockIn: 'Qabeenya galchuu', navStockOut: 'Qabeenya baafachuu', navReturns: 'Deebii',
+    navConditions: 'Haalota', navCustomers: 'Mijeessota', navExpenses: 'Baasota',
+    navBatches: 'Gareewwan', navTaxes: 'Giddugaleessa belcha', navReports: 'Riipoortota',
+    navPermissions: 'Bulchiinsa hayyamaa', navAudit: 'Galmee qorannoo', navAttachments: 'Dabalataawwan',
+    navFeatures: 'Amaloota', navSync: 'Giddugaleessa walsimsaa',
+    navGroupOrganization: 'Dhaabbata', navGroupInventory: 'Qabeenya', navGroupMore: 'Dabalata',
+    statusOnline: 'Sarara irratti', statusOffline: 'Sarara alatti', statusOfflineSim: 'Sarara alatti (yaalii)',
+    darkMode: 'Haala dukkanaa', lightMode: 'Haala ifa',
     kpiProducts: 'Oomishaalee', kpiStockValue: 'Gatii qabeenya', kpiPendingOrders: 'Ajajilee eegaa',
     kpiLowStock: 'Qabeenya xiqqaa', kpiCategories: 'Gurmiilee', kpiWarehouses: 'Mana qabeenya',
     kpiSuppliers: 'Kennitoota', kpiEnterprises: 'Dhaabbileewwan', kpiBranches: 'Daangaalee',
@@ -283,6 +330,14 @@ const translations: Record<Locale, TranslationKeys> = {
     navDashboard: 'لوحة التحكم', navProducts: 'المنتجات', navStock: 'المخزون', navOrders: 'الطلبات',
     navWarehouses: 'المستودعات', navSuppliers: 'الموردون', navCategories: 'الفئات',
     navEnterprises: 'المؤسسات', navBranches: 'الفروع', navUsers: 'المستخدمون', navRoles: 'الأدوار',
+    navSales: 'المبيعات', navStockIn: 'إدخال المخزون', navStockOut: 'إخراج المخزون', navReturns: 'المرتجعات',
+    navConditions: 'الحالات', navCustomers: 'العملاء', navExpenses: 'المصروفات',
+    navBatches: 'الدفعات', navTaxes: 'مركز الضرائب', navReports: 'التقارير',
+    navPermissions: 'مدير الصلاحيات', navAudit: 'سجل التدقيق', navAttachments: 'المرفقات',
+    navFeatures: 'الميزات', navSync: 'مركز المزامنة',
+    navGroupOrganization: 'المؤسسة', navGroupInventory: 'المخزون', navGroupMore: 'المزيد',
+    statusOnline: 'متصل', statusOffline: 'غير متصل', statusOfflineSim: 'غير متصل (محاكاة)',
+    darkMode: 'الوضع الداكن', lightMode: 'الوضع الفاتح',
     kpiProducts: 'المنتجات', kpiStockValue: 'قيمة المخزون', kpiPendingOrders: 'طلبات معلقة',
     kpiLowStock: 'مخزون منخفض', kpiCategories: 'الفئات', kpiWarehouses: 'المستودعات',
     kpiSuppliers: 'الموردون', kpiEnterprises: 'المؤسسات', kpiBranches: 'الفروع',
@@ -323,6 +378,14 @@ const translations: Record<Locale, TranslationKeys> = {
     navDashboard: 'Tableau de bord', navProducts: 'Produits', navStock: 'Stock', navOrders: 'Commandes',
     navWarehouses: 'Entrepôts', navSuppliers: 'Fournisseurs', navCategories: 'Catégories',
     navEnterprises: 'Entreprises', navBranches: 'Branches', navUsers: 'Utilisateurs', navRoles: 'Rôles',
+    navSales: 'Ventes', navStockIn: 'Entrée de stock', navStockOut: 'Sortie de stock', navReturns: 'Retours',
+    navConditions: 'États', navCustomers: 'Clients', navExpenses: 'Dépenses',
+    navBatches: 'Lots', navTaxes: 'Centre des taxes', navReports: 'Rapports',
+    navPermissions: 'Gestion des permissions', navAudit: "Journal d'audit", navAttachments: 'Pièces jointes',
+    navFeatures: 'Fonctionnalités', navSync: 'Centre de synchronisation',
+    navGroupOrganization: 'Organisation', navGroupInventory: 'Inventaire', navGroupMore: 'Plus',
+    statusOnline: 'En ligne', statusOffline: 'Hors ligne', statusOfflineSim: 'Hors ligne (simulé)',
+    darkMode: 'Mode sombre', lightMode: 'Mode clair',
     kpiProducts: 'Produits', kpiStockValue: 'Valeur du stock', kpiPendingOrders: 'Commandes en attente',
     kpiLowStock: 'Stock faible', kpiCategories: 'Catégories', kpiWarehouses: 'Entrepôts',
     kpiSuppliers: 'Fournisseurs', kpiEnterprises: 'Entreprises', kpiBranches: 'Branches',

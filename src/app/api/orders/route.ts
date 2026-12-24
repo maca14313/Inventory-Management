@@ -21,6 +21,12 @@ export async function POST(req: Request) {
     const ctx = getAuthContextFromHeaders(new Headers(req.headers))
     await requirePermission(ctx, 'orders:create')
     const body = await req.json()
+    if (!body || typeof body !== 'object' || !body.type || (body.type !== 'purchase' && body.type !== 'sales')) {
+      return NextResponse.json({ error: 'Validation: type must be "purchase" or "sales"' }, { status: 400 })
+    }
+    if (typeof body.enterpriseId !== 'number') {
+      return NextResponse.json({ error: 'Validation: enterpriseId is required' }, { status: 400 })
+    }
     const data = await db.orders.create(ctx, body)
     return NextResponse.json(data)
   } catch (e) { return handleError(e) }

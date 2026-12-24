@@ -21,6 +21,12 @@ export async function POST(req: Request) {
     const ctx = getAuthContextFromHeaders(new Headers(req.headers))
     await requirePermission(ctx, 'suppliers:create')
     const body = await req.json()
+    if (!body || typeof body !== 'object' || typeof body.name !== 'string' || !body.name.trim()) {
+      return NextResponse.json({ error: 'Validation: name is required' }, { status: 400 })
+    }
+    if (typeof body.enterpriseId !== 'number') {
+      return NextResponse.json({ error: 'Validation: enterpriseId is required' }, { status: 400 })
+    }
     const data = await db.suppliers.create(ctx, body)
     return NextResponse.json(data)
   } catch (e) { return handleError(e) }

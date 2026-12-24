@@ -63,7 +63,7 @@ const PAYMENT_METHODS: Array<{ value: string; label: string; icon: React.Compone
 ]
 const methodLabel = (m: string) => PAYMENT_METHODS.find(x => x.value === m)?.label || m
 
-const money = (n: number | undefined | null) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(n ?? 0))
+const money = (n: number | undefined | null) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'ETB' }).format(Number(n ?? 0))
 const num = (n: number | undefined | null) => new Intl.NumberFormat('en-US').format(Number(n ?? 0))
 
 const PIE_COLORS = ['#10b981', '#3b82f6', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316']
@@ -1324,7 +1324,7 @@ function printDraftReceipt(dr: Draft, warehouses: WH[], customers: Cust[]) {
 // ─── Customers view ──────────────────────────────────────────
 
 function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
-  const { auth, customers, load } = d
+  const { auth, customers, load, enterprises } = d
   const canCreate = hasPermission(auth.role as any, 'customers:create' as Permission)
   const canEdit = hasPermission(auth.role as any, 'customers:edit' as Permission)
   const canDelete = hasPermission(auth.role as any, 'customers:delete' as Permission)
@@ -1333,7 +1333,7 @@ function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const [debtOnly, setDebtOnly] = useState(false)
   const [activeOnly, setActiveOnly] = useState(true)
   const [page, setPage] = useState(1)
-  const [dlg, setDlg] = useState<{ open: boolean; edit: Cust | null; name: string; phone: string; email: string; address: string; notes: string; submitting: boolean }>({ open: false, edit: null, name: '', phone: '', email: '', address: '', notes: '', submitting: false })
+  const [dlg, setDlg] = useState<{ open: boolean; edit: Cust | null; name: string; phone: string; email: string; address: string; notes: string; enterpriseId: string; submitting: boolean }>({ open: false, edit: null, name: '', phone: '', email: '', address: '', notes: '', enterpriseId: '', submitting: false })
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -1348,8 +1348,8 @@ function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
   const safePage = Math.min(page, totalPages)
   const paged = filtered.slice((safePage - 1) * PER_PAGE, safePage * PER_PAGE)
 
-  const openCreate = () => setDlg({ open: true, edit: null, name: '', phone: '', email: '', address: '', notes: '', submitting: false })
-  const openEdit = (c: Cust) => setDlg({ open: true, edit: c, name: c.name, phone: c.phone, email: c.email, address: c.address, notes: c.notes, submitting: false })
+  const openCreate = () => setDlg({ open: true, edit: null, name: '', phone: '', email: '', address: '', notes: '', enterpriseId: '', submitting: false })
+  const openEdit = (c: Cust) => setDlg({ open: true, edit: c, name: c.name, phone: c.phone, email: c.email, address: c.address, notes: c.notes, enterpriseId: '', submitting: false })
 
   const submit = async () => {
     if (!dlg.name.trim()) { toast({ title: 'Name is required', variant: 'destructive' }); return }
@@ -1360,7 +1360,10 @@ function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
         await apiFetch(`/customers/${dlg.edit.id}`, { method: 'PUT', body: JSON.stringify(body) })
         toast({ title: 'Customer updated' })
       } else {
-        if (auth.enterpriseId) body.enterpriseId = auth.enterpriseId
+        // Super admins have no enterprise of their own — the picker decides.
+        const eid = auth.enterpriseId ?? (dlg.enterpriseId ? Number(dlg.enterpriseId) : null)
+        if (!eid) { toast({ title: 'Select an enterprise for this customer', variant: 'destructive' }); setDlg(s => ({ ...s, submitting: false })); return }
+        body.enterpriseId = eid
         await apiFetch('/customers', { method: 'POST', body: JSON.stringify(body) })
         toast({ title: 'Customer created' })
       }
@@ -1450,6 +1453,20 @@ function CustomersView({ d }: { d: ReturnType<typeof useSalesData> }) {
         description={dlg.edit ? undefined : 'Credit sales require a customer — the balance due shows up in the Debts report.'}
         widthClass="max-w-md">
         <div className="space-y-3">
+          {!dlg.edit && !auth.enterpriseId && (
+            <div>
+              <Label className="text-xs">Enterprise *</Label>
+              <select
+                value={dlg.enterpriseId}
+                onChange={e => setDlg(s => ({ ...s, enterpriseId: e.target.value }))}
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <option value="">Select enterprise…</option>
+                {enterprises.map(e => <option key={e.id} value={String(e.id)}>{e.name}</option>)}
+              </select>
+              <p className="text-[10px] text-muted-foreground mt-1">Super administrators must choose which enterprise owns this customer.</p>
+            </div>
+          )}
           <div><Label className="text-xs">Name *</Label><Input value={dlg.name} onChange={e => setDlg(s => ({ ...s, name: e.target.value }))} className="h-9 text-xs" /></div>
           <div className="grid grid-cols-2 gap-2">
             <div><Label className="text-xs">Phone</Label><Input value={dlg.phone} onChange={e => setDlg(s => ({ ...s, phone: e.target.value }))} className="h-9 text-xs" /></div>

@@ -1447,6 +1447,13 @@ export default function IMSApp() {
     if (saved && locales.some(l => l.code === saved)) setLocale(saved as Locale)
   }, [])
   useEffect(() => { if (typeof window !== 'undefined') window.localStorage.setItem('ims-locale', locale) }, [locale])
+  // RTL support: Arabic renders right-to-left; every other locale is LTR.
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const meta = locales.find(l => l.code === locale)
+    document.documentElement.dir = meta?.dir === 'rtl' ? 'rtl' : 'ltr'
+    document.documentElement.lang = locale
+  }, [locale])
   // Re-sync event: the replay engine finished flushing the outbox + refreshed
   // the cache — reload every list from the fresh mirror.
   useEffect(() => {
@@ -1527,7 +1534,7 @@ export default function IMSApp() {
   const openCreate = (type: string) => { setDlgType(type); setDlgEdit(null); setDlgData({ ...EMPTY_ATT_STATE }); setDlgOpen(true) }
   const openEdit = (type: string, item: any) => { setDlgType(type); setDlgEdit(item); setDlgData({ ...item, ...EMPTY_ATT_STATE }); setDlgOpen(true) }
 
-  const fmt = (n: number) => new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD' }).format(n)
+  const fmt = (n: number) => new Intl.NumberFormat(locale, { style: 'currency', currency: 'ETB' }).format(n)
   const fmtN = (n: number) => new Intl.NumberFormat(locale).format(n)
   const statusColor = (status: string) => {
     const m: Record<string, string> = {
@@ -2749,7 +2756,7 @@ export default function IMSApp() {
                     return (<div id={`stockin-print-${r.id}`}>
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Items ({totalItems}) · Total Qty: {totalQty} · Value: {fmt(totalValue)}</span>
-                        <Button size="sm" variant="outline" onClick={() => { const w = window.open('', '_blank', 'width=800,height=600'); if (!w) return; w.document.write('<html><head><title>Stock In - ' + r.recorderCode + '</title><style>body{font-family:system-ui,sans-serif;padding:24px}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #e2e8f0;padding:6px 10px;text-align:left;font-size:13px}th{background:#f1f5f9;font-weight:600}.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600}.saved{background:#dcfce7;color:#166534}.pending{background:#fef3c7;color:#92400e}h2{font-size:18px;margin:0}p{color:#64748b;font-size:13px;margin:4px 0}.summary{margin-top:8px;font-size:13px;color:#334155;font-weight:600}</style></head><body>'); w.document.write('<h2>' + r.recorderCode + '</h2>'); w.document.write('<p>Date: ' + new Date(r.createdAt).toLocaleString() + '</p>'); w.document.write('<p>Supplier: ' + r.personName + (r.personPhone ? ' | Phone: ' + r.personPhone : '') + (r.personEmail ? ' | Email: ' + r.personEmail : '') + '</p>'); if (r.personAddress) w.document.write('<p>Address: ' + r.personAddress + '</p>'); if (r.notes) w.document.write('<p>Notes: ' + r.notes + '</p>'); w.document.write('<table><thead><tr><th>Product</th><th style="text-align:right">Qty</th><th>Unit</th><th style="text-align:right">Cost/Unit</th><th style="text-align:right">Total</th><th>Status</th></tr></thead><tbody>'); allItems.forEach((item: any) => { const prod = products.find((p: any) => p.id === item.productId); w.document.write('<tr><td>' + (prod?.name || '#'+item.productId) + '</td><td style="text-align:right">' + item.quantity + '</td><td>' + item.unit + '</td><td style="text-align:right">' + (item.costPerUnit || 0).toFixed(2) + '</td><td style="text-align:right">' + ((item.costPerUnit || 0) * item.quantity).toFixed(2) + '</td><td><span class="badge ' + (item._pending ? 'pending' : 'saved') + '">' + (item._pending ? 'Pending' : 'Saved') + '</span></td></tr>') }); w.document.write('</tbody></table>'); w.document.write('<p class="summary">Total Items: ' + totalItems + ' · Total Qty: ' + totalQty + ' · Total Value: $' + totalValue.toFixed(2) + '</p>'); w.document.write('</body></html>'); w.document.close(); w.print() }} className="h-5 text-[10px] gap-0.5"><Printer className="w-2.5 h-2.5" />Print</Button>
+                        <Button size="sm" variant="outline" onClick={() => { const w = window.open('', '_blank', 'width=800,height=600'); if (!w) return; w.document.write('<html><head><title>Stock In - ' + r.recorderCode + '</title><style>body{font-family:system-ui,sans-serif;padding:24px}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #e2e8f0;padding:6px 10px;text-align:left;font-size:13px}th{background:#f1f5f9;font-weight:600}.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600}.saved{background:#dcfce7;color:#166534}.pending{background:#fef3c7;color:#92400e}h2{font-size:18px;margin:0}p{color:#64748b;font-size:13px;margin:4px 0}.summary{margin-top:8px;font-size:13px;color:#334155;font-weight:600}</style></head><body>'); w.document.write('<h2>' + r.recorderCode + '</h2>'); w.document.write('<p>Date: ' + new Date(r.createdAt).toLocaleString() + '</p>'); w.document.write('<p>Supplier: ' + r.personName + (r.personPhone ? ' | Phone: ' + r.personPhone : '') + (r.personEmail ? ' | Email: ' + r.personEmail : '') + '</p>'); if (r.personAddress) w.document.write('<p>Address: ' + r.personAddress + '</p>'); if (r.notes) w.document.write('<p>Notes: ' + r.notes + '</p>'); w.document.write('<table><thead><tr><th>Product</th><th style="text-align:right">Qty</th><th>Unit</th><th style="text-align:right">Cost/Unit</th><th style="text-align:right">Total</th><th>Status</th></tr></thead><tbody>'); allItems.forEach((item: any) => { const prod = products.find((p: any) => p.id === item.productId); w.document.write('<tr><td>' + (prod?.name || '#'+item.productId) + '</td><td style="text-align:right">' + item.quantity + '</td><td>' + item.unit + '</td><td style="text-align:right">' + (item.costPerUnit || 0).toFixed(2) + '</td><td style="text-align:right">' + ((item.costPerUnit || 0) * item.quantity).toFixed(2) + '</td><td><span class="badge ' + (item._pending ? 'pending' : 'saved') + '">' + (item._pending ? 'Pending' : 'Saved') + '</span></td></tr>') }); w.document.write('</tbody></table>'); w.document.write('<p class="summary">Total Items: ' + totalItems + ' · Total Qty: ' + totalQty + ' · Total Value: ETB ' + totalValue.toFixed(2) + '</p>'); w.document.write('</body></html>'); w.document.close(); w.print() }} className="h-5 text-[10px] gap-0.5"><Printer className="w-2.5 h-2.5" />Print</Button>
                       </div>
                       {totalItems > 0 ? (<>
                         {/* Mobile: stacked cards */}
@@ -4368,9 +4375,21 @@ export default function IMSApp() {
               const inv = navItems.filter(n => INV_KEYS.has(n.key))
               const more = navItems.filter(n => MORE_KEYS.has(n.key))
               const renderBtn = (item: typeof navItems[number]) => { const Icon = ICONS[item.icon] || Box; const active = page === item.key
+                // Localize the nav label when a translation exists (falls back to English).
+                const NAV_L10N: Record<string, Parameters<typeof t>[1]> = {
+                  dashboard: 'navDashboard', products: 'navProducts', stock: 'navStock', orders: 'navOrders',
+                  warehouses: 'navWarehouses', suppliers: 'navSuppliers', categories: 'navCategories',
+                  enterprises: 'navEnterprises', branches: 'navBranches', users: 'navUsers',
+                  sales: 'navSales', stockIn: 'navStockIn', stockOut: 'navStockOut', returns: 'navReturns',
+                  conditions: 'navConditions', customers: 'navCustomers', expenses: 'navExpenses',
+                  batches: 'navBatches', taxes: 'navTaxes', reports: 'navReports',
+                  permissions: 'navPermissions', audit: 'navAudit', attachments: 'navAttachments',
+                  features: 'navFeatures', sync: 'navSync',
+                }
+                const label = NAV_L10N[item.key] ? t(locale, NAV_L10N[item.key]) : item.label
                 return (<button key={item.key} onClick={() => { setPage(item.key); setSidebarOpen(false) }}
                   className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium transition-all ${active ? 'bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}>
-                  <Icon className="w-4 h-4" /><span>{item.label}</span></button>) }
+                  <Icon className="w-4 h-4" /><span>{label}</span></button>) }
               const renderGroup = (label: string, items: typeof navItems) => items.length === 0 ? null : (
                 <div className="space-y-0.5">
                   <div className="px-3 pt-1.5 pb-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground/70">{label}</div>
@@ -4382,10 +4401,10 @@ export default function IMSApp() {
               const others = navItems.filter(n => !knownKeys.has(n.key))
               return (<>
                 {top.length > 0 && <div className="space-y-0.5">{top.map(renderBtn)}</div>}
-                {renderGroup('Organization', org)}
-                {renderGroup('Inventory', inv)}
+                {renderGroup(t(locale, 'navGroupOrganization'), org)}
+                {renderGroup(t(locale, 'navGroupInventory'), inv)}
                 {others.length > 0 && <div className="space-y-0.5">{others.map(renderBtn)}</div>}
-                {renderGroup('More', more)}
+                {renderGroup(t(locale, 'navGroupMore'), more)}
               </>)
               // 'present' kept for future per-item visibility checks; reference to avoid unused warning
               void present
@@ -4396,14 +4415,14 @@ export default function IMSApp() {
             <button onClick={() => { setPage('sync'); setSidebarOpen(false) }}
               className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm transition ${!offline.online || offline.simulated ? 'bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-400' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'}`}>
               {offline.simulated || !offline.online ? <CloudOff className="w-4 h-4" /> : <Cloud className="w-4 h-4" />}
-              <span className="flex-1 text-left">{offline.simulated ? 'Offline (simulated)' : offline.online ? 'Online' : 'Offline'}</span>
+              <span className="flex-1 text-left">{offline.simulated ? t(locale, 'statusOfflineSim') : offline.online ? t(locale, 'statusOnline') : t(locale, 'statusOffline')}</span>
               {offline.pending > 0 && <Badge className="bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400 border-0 text-[9px] px-1.5">{offline.pending} queued</Badge>}
               {offline.syncing && <Loader2 className="w-3 h-3 animate-spin" />}
             </button>
             <button onClick={() => setTheme(isDark ? 'light' : 'dark')}
               className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground transition">
               {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              {isDark ? 'Light Mode' : 'Dark Mode'}
+              {isDark ? t(locale, 'lightMode') : t(locale, 'darkMode')}
             </button>
             <div className="flex gap-1 justify-center">{locales.map(l => (
               <button key={l.code} onClick={() => setLocale(l.code)} className={`px-2 py-1 rounded-lg text-[10px] font-medium transition ${locale === l.code ? 'bg-blue-600 text-white' : 'bg-muted/50 text-muted-foreground hover:bg-muted'}`}>{l.code.toUpperCase()}</button>))}</div>
@@ -4732,6 +4751,10 @@ export default function IMSApp() {
 
               {/* ─── Supplier ─── */}
               {dlgType === 'supplier' && <>
+                {role==='super_admin' && <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
+                  <SectionHeader icon={Building2}>Organization</SectionHeader>
+                  <div className="space-y-1"><IconLabel icon={Building2}>Enterprise</IconLabel><PaginatedCombobox items={enterprises.map(e=>({value:String(e.id),label:e.name}))} value={dlgData.enterpriseId ? String(dlgData.enterpriseId) : ''} onChange={v=>setDlgData({...dlgData,enterpriseId:parseInt(v)})} placeholder="Select enterprise..." perPage={10} /></div>
+                </div>}
                 <div className="bg-muted/30 rounded-lg p-2.5 space-y-2">
                   <SectionHeader icon={Truck}>Company</SectionHeader>
                   <div className="space-y-1"><IconLabel icon={Truck}>Name</IconLabel><Input value={dlgData.name||''} onChange={e=>setDlgData({...dlgData,name:e.target.value})} className="h-8 text-sm rounded-md" /></div>
@@ -4824,16 +4847,19 @@ export default function IMSApp() {
                 if (dlgType==='warehouse'&&!sd.enterpriseId) sd.enterpriseId=eid
                 // Derive enterpriseId from the selected warehouse when missing
                 // (e.g. super_admin has no enterprise scope of their own).
-                if ((dlgType==='stockOut'||dlgType==='stockInRecorder'||dlgType==='stockOutItem')&&!sd.enterpriseId&&sd.warehouseId){const wh=warehouses.find(w=>w.id===sd.warehouseId);if(wh)sd.enterpriseId=wh.enterpriseId}
+                if ((dlgType==='stockOut'||dlgType==='stockInRecorder'||dlgType==='stockOutItem'||dlgType==='order')&&!sd.enterpriseId&&sd.warehouseId){const wh=warehouses.find(w=>w.id===sd.warehouseId);if(wh)sd.enterpriseId=wh.enterpriseId}
                 if (dlgType==='stockOut'&&!sd.enterpriseId) sd.enterpriseId=eid
+                if (dlgType==='order'&&!sd.enterpriseId) sd.enterpriseId=eid
+                if (dlgType==='order'&&!sd.type) sd.type='purchase'
                 if (dlgType==='stockInRecorder'&&!sd.enterpriseId) sd.enterpriseId=eid
                 if (dlgType==='category'&&!sd.enterpriseId) sd.enterpriseId=eid
                 if (dlgType==='condition'&&!sd.enterpriseId) sd.enterpriseId=eid
+                if (dlgType==='supplier'&&!sd.enterpriseId) sd.enterpriseId=eid
                 // Normalize conditionId (empty string/undefined → null)
                 if (dlgType==='registerItem' || dlgType==='stockIn' || dlgType==='stockOutItem') {
                   if (!sd.conditionId || sd.conditionId === 0) sd.conditionId = null
                 }
-                if (dlgType==='stock') await crud.create('/stock',{productId:dlgData.productId,warehouseId:dlgData.warehouseId,delta:dlgData.delta})
+                if (dlgType==='stock') await crud.create('/stock',{action:'adjust',productId:dlgData.productId,warehouseId:dlgData.warehouseId,newQuantity:Math.max(0,(Number(dlgData.quantity)||0)+(Number(dlgData.delta)||0))})
                 else if (dlgType==='registerItem') {
                   // Register Item: create product + stock-in in one step
                   if (!dlgData.name?.trim()) { toast({ title: 'Enter product name', variant: 'destructive' }); return }

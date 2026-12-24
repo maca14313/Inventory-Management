@@ -157,7 +157,7 @@ async function main() {
       const acceptable = isBadReport
         ? (username === 'acme_wh1_user' ? [400, 403].includes(res.status) : res.status === expected)
         : [200, 403].includes(res.status)
-      if (!acceptable) failed++, failures.push(`${username} ${ep}`), console.log(`  ✗ ${username} ${ep} — status ${res.status} ${JSON.stringify(res.body).slice(0, 120)}`)
+      if (!acceptable) { failed++; failures.push(`${username} ${ep}`); console.log(`  ✗ ${username} ${ep} — status ${res.status} ${JSON.stringify(res.body).slice(0, 120)}`) }
       else passed++
     }
     process.stdout.write(`  ✓ all roles: ${ep}\n`)

@@ -137,13 +137,10 @@ export function getPool(): Pool {
     queueLimit: 0,
     enableKeepAlive: true,
     idleTimeout: 60000, // 60s — no cold reconnects (§16)
-    // MySQL 8/9 hosts that authenticate with caching_sha2_password over a
-    // non-TLS connection require the server's RSA public key. Opt-in only
-    // (MYSQL_ALLOW_PUBLIC_KEY=true) — cPanel MariaDB/MySQL5.7-style hosts
-    // with mysql_native_password never need it, so the default stays off.
-    ...(String(process.env.MYSQL_ALLOW_PUBLIC_KEY || '').toLowerCase() === 'true'
-      ? { allowPublicKeyRetrieval: true }
-      : {}),
+    // MySQL 8/9 caching_sha2_password over non-TLS: mysql2 performs the RSA
+    // public-key exchange natively when full auth is required — no extra
+    // option needed (allowPublicKeyRetrieval is JDBC-only and rejected by
+    // mysql2 with a deprecation warning).
     // §17 SQL-injection safety:
     multipleStatements: false,
     // SUM()/AVG() over INT/BIGINT come back as DECIMAL — return real numbers.
